@@ -34,21 +34,30 @@ fn main() {
     let windres = std::env::var("WINDRES").unwrap_or_else(|_| "x86_64-w64-mingw32-windres".to_string());
     let msvc = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default() == "msvc";
 
-    let mut cmd = Command::new(&windres);
-    if msvc {
-        cmd.arg("--target").arg("pe-x86-64");
+    let compile = |preprocessor: Option<&str>| -> bool {
+        let mut cmd = Command::new(&windres);
+        if msvc {
+            cmd.arg("--target").arg("pe-x86-64");
+        }
+        if let Some(p) = preprocessor {
+            cmd.arg("--preprocessor").arg(p);
+        }
+        cmd.arg("app.rc")
+            .arg("-O")
+            .arg("coff")
+            .arg("-o")
+            .arg(&obj)
+            .status()
+            .unwrap_or_else(|e| {
+                panic!("无法执行 {windres}: {e}（需要 windres，或用 WINDRES 指定路径）")
+            })
+            .success()
+    };
+    // 先用 windres 默认预处理（需要 mingw 的 gcc）；交叉编译环境里常常没有，
+    // 退回系统 cpp 也能正确处理 #pragma code_page 与 UTF-8 源文件
+    if !compile(None) && !compile(Some("cpp")) {
+        panic!("windres 编译资源失败");
     }
-    let status = cmd
-        .arg("app.rc")
-        .arg("-O")
-        .arg("coff")
-        .arg("-o")
-        .arg(&obj)
-        .status()
-        .unwrap_or_else(|e| {
-            panic!("无法执行 {windres}: {e}（需要 windres，或用 WINDRES 指定路径）")
-        });
-    assert!(status.success(), "windres 编译资源失败");
 
     println!("cargo:rustc-link-arg={}", obj.display());
 }

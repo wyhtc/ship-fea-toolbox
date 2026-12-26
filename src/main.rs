@@ -2426,14 +2426,52 @@ fn arrow_head(p: &egui::Painter, from: Pos2, tip: Pos2, size: f32, color: Color3
 
 // ==================== 示意图 ====================
 fn draw_force_diagram(ui: &mut egui::Ui, force: f64, angle: f64, valid: bool) {
-    let (resp, p) = ui.allocate_painter(
-        vec2(ui.available_width().max(220.0), 232.0),
-        Sense::hover(),
-    );
+    // 示意图按内容居中：宽度收在 560 以内，避免卡片右侧留出大片空白
+    let avail = ui.available_width();
+    let w = avail.min(560.0).max(220.0);
+    let left_pad = ((avail - w) * 0.5).max(0.0);
+    let (resp, p) = ui
+        .horizontal(|ui| {
+            ui.add_space(left_pad);
+            ui.allocate_painter(vec2(w, 232.0), Sense::hover())
+        })
+        .inner;
     let rect = resp.rect;
     p.rect_filled(rect, Rounding::same(9.0), field_fill());
 
-    let origin = pos2(rect.left() + 66.0, rect.top() + 60.0);
+    let show = valid && force > 0.0;
+    let (fx, fy) = if show {
+        logic::force_components(force, angle)
+    } else {
+        (0.0, 0.0)
+    };
+
+    // 原点按矢量方向自适应：让「原点 + 矢量」整体落在绘图区正中，
+    // 这样 0°~360° 任意角度（含 >90° 的负向分量）都不会被边框裁掉
+    let pad_x = 78.0_f32;
+    let pad_y = 44.0_f32;
+    let inner_w = (rect.width() - pad_x * 2.0).max(40.0) as f64;
+    let inner_h = (rect.height() - pad_y * 2.0).max(40.0) as f64;
+    let mut scale = 0.0_f64;
+    if show {
+        let mut s = f64::INFINITY;
+        if fx.abs() > 1e-9 {
+            s = s.min(inner_w / fx.abs());
+        }
+        if fy.abs() > 1e-9 {
+            s = s.min(inner_h / fy.abs());
+        }
+        if s.is_finite() {
+            scale = s * 0.94;
+        }
+    }
+    let center = rect.center();
+    let origin = pos2(
+        center.x - (fx * scale / 2.0) as f32,
+        center.y - (fy * scale / 2.0) as f32,
+    );
+
+    // 十字轴贯穿绘图区，原点落在哪就画到哪
     p.line_segment(
         [
             pos2(rect.left() + 12.0, origin.y),
@@ -2449,7 +2487,7 @@ fn draw_force_diagram(ui: &mut egui::Ui, force: f64, angle: f64, valid: bool) {
         Stroke::new(1.0_f32, pal().border),
     );
 
-    if !valid || force <= 0.0 {
+    if !show {
         p.text(
             rect.center(),
             Align2::CENTER_CENTER,
@@ -2460,18 +2498,10 @@ fn draw_force_diagram(ui: &mut egui::Ui, force: f64, angle: f64, valid: bool) {
         return;
     }
 
-    let (fx, fy) = logic::force_components(force, angle);
-    let max_w = (rect.width() - 140.0).max(40.0) as f64;
-    let max_h = (rect.height() - 96.0).max(40.0) as f64;
-    let mut scale = 600.0_f64;
-    if fx.abs() > 1e-9 {
-        scale = scale.min(max_w / fx.abs());
-    }
-    if fy.abs() > 1e-9 {
-        scale = scale.min(max_h / fy.abs());
-    }
-    let scale = scale * 0.94;
-    let tip = pos2(origin.x + (fx * scale) as f32, origin.y + (fy * scale) as f32);
+    let tip = pos2(
+        origin.x + (fx * scale) as f32,
+        origin.y + (fy * scale) as f32,
+    );
     let x_end = pos2(tip.x, origin.y);
     let y_end = pos2(origin.x, tip.y);
 
@@ -2490,48 +2520,121 @@ fn draw_force_diagram(ui: &mut egui::Ui, force: f64, angle: f64, valid: bool) {
     p.line_segment([origin, tip], Stroke::new(2.4_f32, pal().accent_dark));
     arrow_head(&p, origin, tip, 11.0, pal().accent_dark);
 
+    // 角度弧：半径不超过矢量长度的一半，标注跟着弧的中线走
     let rad = angle.to_radians();
-    let r = 38.0;
-    let steps = 24;
-    let arc: Vec<Pos2> = (0..=steps)
-        .map(|i| {
-            let a = rad * (i as f64 / steps as f64);
-            pos2(
-                origin.x + (r as f64 * a.cos()) as f32,
-                origin.y + (r as f64 * a.sin()) as f32,
-            )
-        })
-        .collect();
-    p.add(Shape::line(arc, Stroke::new(1.2_f32, pal().faint)));
-    p.text(
-        pos2(origin.x + r * 1.55, origin.y - 7.0),
-        Align2::CENTER_BOTTOM,
-        format!("θ = {}°", logic::fmt2(angle)),
-        FontId::new(11.5, FontFamily::Proportional),
-        pal().muted,
-    );
+    let len = ((fx * scale) as f32).hypot((fy * scale) as f32);
+    let r = 38.0_f32.min(len * 0.45);
+    if r > 8.0 {
+        let steps = 24;
+        let arc: Vec<Pos2> = (0..=steps)
+            .map(|i| {
+                let a = rad * (i as f64 / steps as f64);
+                pos2(
+                    origin.x + (r as f64 * a.cos()) as f32,
+                    origin.y + (r as f64 * a.sin()) as f32,
+                )
+            })
+            .collect();
+        p.add(Shape::line(arc, Stroke::new(1.2_f32, pal().faint)));
 
-    if fx.abs() > 1e-9 {
+        let mid = rad * 0.5;
+        let mut lp = pos2(
+            origin.x + (r as f64 * 1.6 * mid.cos()) as f32,
+            origin.y + (r as f64 * 1.6 * mid.sin()) as f32,
+        );
+        let mut right = mid.cos() >= 0.0;
+        // down = 文字排在锚点下方
+        let mut down = mid.sin() >= 0.0;
+        if mid.sin().abs() < 0.18 {
+            // 角度接近 0° / 180°，弧几乎压在水平轴上，标注抬到轴上方
+            lp.y -= 10.0;
+            down = false;
+        }
+        let a_mod = angle.rem_euclid(360.0);
+        if a_mod > 300.0 {
+            // 弧接近闭合整圈，标注挪到弧顶的缺口里并往右排，避免压在弧线和 Fy 上
+            lp = pos2(origin.x + r * 0.5, origin.y - r - 8.0);
+            right = true;
+            down = false;
+        }
+        // 标注收在边框内，避免大角度时被裁掉
+        let b = rect.shrink(6.0);
+        let (tw, th) = (78.0_f32, 16.0_f32);
+        lp.x = if right {
+            lp.x.min(b.right() - tw)
+        } else {
+            lp.x.max(b.left() + tw)
+        }
+        .clamp(b.left() + 2.0, b.right() - 2.0);
+        lp.y = if down {
+            lp.y.min(b.bottom() - th)
+        } else {
+            lp.y.max(b.top() + th)
+        }
+        .clamp(b.top() + 2.0, b.bottom() - 2.0);
+        let align = match (right, down) {
+            (true, true) => Align2::LEFT_TOP,
+            (false, true) => Align2::RIGHT_TOP,
+            (true, false) => Align2::LEFT_BOTTOM,
+            (false, false) => Align2::RIGHT_BOTTOM,
+        };
+        // 整数角度不显示多余小数位
+        let a_txt = if (angle - angle.round()).abs() < 1e-9 {
+            format!("{}", angle.round() as i64)
+        } else {
+            logic::fmt2(angle)
+        };
         p.text(
-            pos2((origin.x + x_end.x) / 2.0, origin.y + 9.0),
-            Align2::CENTER_TOP,
+            lp,
+            align,
+            format!("θ = {}°", a_txt),
+            FontId::new(11.5, FontFamily::Proportional),
+            pal().muted,
+        );
+    }
+
+    // 分量标注避开矢量本体：Fx 写在分力相反侧，Fy 同理
+    if fx.abs() > 1e-9 {
+        let (y, align) = if fy >= 0.0 {
+            (origin.y + 9.0, Align2::CENTER_TOP)
+        } else {
+            (origin.y - 9.0, Align2::CENTER_BOTTOM)
+        };
+        // 标签放在段长 0.72 处，避开原点附近的角度弧
+        p.text(
+            pos2(origin.x + (x_end.x - origin.x) * 0.72, y),
+            align,
             format!("Fx {}", logic::fmt2(fx)),
             FontId::new(11.5, FontFamily::Proportional),
             pal().accent,
         );
     }
     if fy.abs() > 1e-9 {
+        let (x, align) = if fx >= 0.0 {
+            (origin.x - 10.0, Align2::RIGHT_CENTER)
+        } else {
+            (origin.x + 10.0, Align2::LEFT_CENTER)
+        };
         p.text(
-            pos2(origin.x - 10.0, (origin.y + y_end.y) / 2.0),
-            Align2::RIGHT_CENTER,
+            pos2(x, origin.y + (y_end.y - origin.y) * 0.72),
+            align,
             format!("Fy {}", logic::fmt2(fy)),
             FontId::new(11.5, FontFamily::Proportional),
             pal().teal,
         );
     }
+
+    // 合力标注沿箭头方向再往外一点，随象限换对齐
+    let dir = vec2(tip.x - origin.x, tip.y - origin.y).normalized() * 15.0;
+    let falign = match (fx >= 0.0, fy >= 0.0) {
+        (true, true) => Align2::LEFT_TOP,
+        (false, true) => Align2::RIGHT_TOP,
+        (true, false) => Align2::LEFT_BOTTOM,
+        (false, false) => Align2::RIGHT_BOTTOM,
+    };
     p.text(
-        pos2(tip.x + 9.0, tip.y - 4.0),
-        Align2::LEFT_BOTTOM,
+        tip + dir,
+        falign,
         format!("F {}", logic::fmt2(force)),
         FontId::new(11.5, FontFamily::Proportional),
         pal().accent_dark,
