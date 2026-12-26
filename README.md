@@ -2,6 +2,11 @@
 
 把日常做锚系泊 / 舵系 / 基座结构校核时零散用到的几个小工具合并成了一个 Windows 程序，Rust + egui 原生实现，单文件、不联网、不写注册表。
 
+## 下载
+
+预编译 Windows 单文件：[Releases](https://github.com/wyhtc/ship-fea-toolbox/releases) → `ship-fea-toolbox-v1.0.5-windows-x64.exe`（文件名带版本号，便于区分在用版本）。
+
+
 ## 包含的五个模块
 
 | 模块 | 功能 | 快捷键 |
