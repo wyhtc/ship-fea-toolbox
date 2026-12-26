@@ -788,7 +788,7 @@ impl App {
         let st = &mut self.force;
 
         card(ui, (16.0, 14.0), |ui| {
-            card_header(ui, "输入参数", Some("逆时针为正，0° 为水平向右"), None);
+            card_header(ui, "输入参数", Some("逆时针为正，0° 水平向右，90° 垂直向上"), None);
             ui.add_space(10.0);
             ui.columns(2, |cols| {
                 labeled_field(&mut cols[0], "合力 F（kN）", &mut st.force);
@@ -843,7 +843,7 @@ impl App {
                     ui.add_space(8.0);
                     metric_box(
                         ui,
-                        "垂直向下分力 Fy",
+                        "垂直向上分力 Fy",
                         if valid { logic::fmt2(fy) } else { "--".into() },
                         "kN",
                         pal().teal,
@@ -863,7 +863,7 @@ impl App {
                         copy_text(
                             ui,
                             format!(
-                                "F = {} kN，θ = {}°\nFx = {} kN（水平向右）\nFy = {} kN（垂直向下）",
+                                "F = {} kN，θ = {}°\nFx = {} kN（水平向右）\nFy = {} kN（垂直向上）",
                                 logic::fmt2(f.unwrap_or(0.0)),
                                 logic::fmt2(ang.unwrap_or(0.0)),
                                 logic::fmt2(fx),
@@ -2433,7 +2433,7 @@ fn draw_force_diagram(ui: &mut egui::Ui, force: f64, angle: f64, valid: bool) {
     let (resp, p) = ui
         .horizontal(|ui| {
             ui.add_space(left_pad);
-            ui.allocate_painter(vec2(w, 232.0), Sense::hover())
+            ui.allocate_painter(vec2(w, 264.0), Sense::hover())
         })
         .inner;
     let rect = resp.rect;
@@ -2449,7 +2449,8 @@ fn draw_force_diagram(ui: &mut egui::Ui, force: f64, angle: f64, valid: bool) {
     // 原点按矢量方向自适应：让「原点 + 矢量」整体落在绘图区正中，
     // 这样 0°~360° 任意角度（含 >90° 的负向分量）都不会被边框裁掉
     let pad_x = 78.0_f32;
-    let pad_y = 44.0_f32;
+    // 竖直方向多留一点：角度弧 + θ 标注都在原点周围，太窄会顶到边框
+    let pad_y = 62.0_f32;
     let inner_w = (rect.width() - pad_x * 2.0).max(40.0) as f64;
     let inner_h = (rect.height() - pad_y * 2.0).max(40.0) as f64;
     let mut scale = 0.0_f64;
@@ -2466,9 +2467,12 @@ fn draw_force_diagram(ui: &mut egui::Ui, force: f64, angle: f64, valid: bool) {
         }
     }
     let center = rect.center();
+    // 屏幕 y 向下，而 Fy 正方向向上，所以纵向取负
     let origin = pos2(
-        center.x - (fx * scale / 2.0) as f32,
-        center.y - (fy * scale / 2.0) as f32,
+        (center.x - (fx * scale / 2.0) as f32)
+            .clamp(rect.left() + pad_x * 0.5, rect.right() - pad_x * 0.5),
+        (center.y + (fy * scale / 2.0) as f32)
+            .clamp(rect.top() + pad_y * 0.5, rect.bottom() - pad_y * 0.5),
     );
 
     // 十字轴贯穿绘图区，原点落在哪就画到哪
@@ -2500,7 +2504,7 @@ fn draw_force_diagram(ui: &mut egui::Ui, force: f64, angle: f64, valid: bool) {
 
     let tip = pos2(
         origin.x + (fx * scale) as f32,
-        origin.y + (fy * scale) as f32,
+        origin.y - (fy * scale) as f32,
     );
     let x_end = pos2(tip.x, origin.y);
     let y_end = pos2(origin.x, tip.y);
@@ -2531,52 +2535,25 @@ fn draw_force_diagram(ui: &mut egui::Ui, force: f64, angle: f64, valid: bool) {
                 let a = rad * (i as f64 / steps as f64);
                 pos2(
                     origin.x + (r as f64 * a.cos()) as f32,
-                    origin.y + (r as f64 * a.sin()) as f32,
+                    origin.y - (r as f64 * a.sin()) as f32,
                 )
             })
             .collect();
         p.add(Shape::line(arc, Stroke::new(1.2_f32, pal().faint)));
 
-        let mid = rad * 0.5;
-        let mut lp = pos2(
-            origin.x + (r as f64 * 1.6 * mid.cos()) as f32,
-            origin.y + (r as f64 * 1.6 * mid.sin()) as f32,
-        );
-        let mut right = mid.cos() >= 0.0;
-        // down = 文字排在锚点下方
-        let mut down = mid.sin() >= 0.0;
-        if mid.sin().abs() < 0.18 {
-            // 角度接近 0° / 180°，弧几乎压在水平轴上，标注抬到轴上方
-            lp.y -= 10.0;
-            down = false;
-        }
-        let a_mod = angle.rem_euclid(360.0);
-        if a_mod > 300.0 {
-            // 弧接近闭合整圈，标注挪到弧顶的缺口里并往右排，避免压在弧线和 Fy 上
-            lp = pos2(origin.x + r * 0.5, origin.y - r - 8.0);
-            right = true;
-            down = false;
-        }
-        // 标注收在边框内，避免大角度时被裁掉
-        let b = rect.shrink(6.0);
-        let (tw, th) = (78.0_f32, 16.0_f32);
-        lp.x = if right {
-            lp.x.min(b.right() - tw)
+        // θ 标注：放在弧起点（水平向右）外侧，文字朝着远离原点的方向排，
+        // 这样无论角度多大都不会压到弧线和矢量；右侧放不下就翻到左侧
+        let d = r * 1.5 + 6.0;
+        let tw = 78.0_f32;
+        let lp = if origin.x + d + tw <= rect.right() - 8.0 {
+            pos2(origin.x + d, origin.y - 6.0)
         } else {
-            lp.x.max(b.left() + tw)
-        }
-        .clamp(b.left() + 2.0, b.right() - 2.0);
-        lp.y = if down {
-            lp.y.min(b.bottom() - th)
+            pos2(origin.x - d, origin.y - 6.0)
+        };
+        let align = if lp.x > origin.x {
+            Align2::LEFT_CENTER
         } else {
-            lp.y.max(b.top() + th)
-        }
-        .clamp(b.top() + 2.0, b.bottom() - 2.0);
-        let align = match (right, down) {
-            (true, true) => Align2::LEFT_TOP,
-            (false, true) => Align2::RIGHT_TOP,
-            (true, false) => Align2::LEFT_BOTTOM,
-            (false, false) => Align2::RIGHT_BOTTOM,
+            Align2::RIGHT_CENTER
         };
         // 整数角度不显示多余小数位
         let a_txt = if (angle - angle.round()).abs() < 1e-9 {
@@ -2595,6 +2572,7 @@ fn draw_force_diagram(ui: &mut egui::Ui, force: f64, angle: f64, valid: bool) {
 
     // 分量标注避开矢量本体：Fx 写在分力相反侧，Fy 同理
     if fx.abs() > 1e-9 {
+        // fy > 0 时矢量向上，标注排到轴的下侧
         let (y, align) = if fy >= 0.0 {
             (origin.y + 9.0, Align2::CENTER_TOP)
         } else {
@@ -2626,11 +2604,12 @@ fn draw_force_diagram(ui: &mut egui::Ui, force: f64, angle: f64, valid: bool) {
 
     // 合力标注沿箭头方向再往外一点，随象限换对齐
     let dir = vec2(tip.x - origin.x, tip.y - origin.y).normalized() * 15.0;
+    // fy > 0 箭头朝上，标注排到箭头上方
     let falign = match (fx >= 0.0, fy >= 0.0) {
-        (true, true) => Align2::LEFT_TOP,
-        (false, true) => Align2::RIGHT_TOP,
-        (true, false) => Align2::LEFT_BOTTOM,
-        (false, false) => Align2::RIGHT_BOTTOM,
+        (true, true) => Align2::LEFT_BOTTOM,
+        (false, true) => Align2::RIGHT_BOTTOM,
+        (true, false) => Align2::LEFT_TOP,
+        (false, false) => Align2::RIGHT_TOP,
     };
     p.text(
         tip + dir,

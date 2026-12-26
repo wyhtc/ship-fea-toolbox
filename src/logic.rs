@@ -62,7 +62,7 @@ pub fn parse_int(text: &str) -> Option<i64> {
 
 // ==================== 一、分力计算器 ====================
 
-/// 合力按与水平线夹角分解：水平向右 Fx、垂直向下 Fy。
+/// 合力按与水平线夹角分解：水平向右 Fx、垂直向上 Fy（角度逆时针为正）。
 pub fn force_components(force: f64, angle_deg: f64) -> (f64, f64) {
     let rad = angle_deg.to_radians();
     (force * rad.cos(), force * rad.sin())
