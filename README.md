@@ -1,10 +1,12 @@
-# 船舶有限元工具箱 v1.0.5
+# 船舶有限元工具箱 v1.0.6
 
 把日常做锚系泊 / 舵系 / 基座结构校核时零散用到的几个小工具合并成了一个 Windows 程序，Rust + egui 原生实现，单文件、不联网、不写注册表。
 
 ## 下载
 
-预编译 Windows 单文件：[Releases](https://github.com/wyhtc/ship-fea-toolbox/releases) → `ship-fea-toolbox-v1.0.5-windows-x64.exe`（文件名带版本号，便于区分在用版本）。
+预编译 Windows 单文件：[Releases](https://github.com/wyhtc/ship-fea-toolbox/releases) → `ship-fea-toolbox-v1.0.6-windows-x64.exe`（文件名带版本号，便于区分在用版本）。
+
+支持 Windows 7 SP1 / 8.1 / 10 / 11（x64）。Win7 兼容构建用 rustc 1.77.2 + 静态 CRT，导入表只依赖 Win7 自带 DLL，细节见 [docs/WIN7.md](docs/WIN7.md)。
 
 
 ## 包含的五个模块
@@ -79,7 +81,7 @@ H  = hw + tf
 ## 文件
 
 ```
-船舶有限元工具箱_v1.0.5.exe   直接双击运行，无需安装、无运行库依赖
+船舶有限元工具箱_v1.0.6.exe   直接双击运行，无需安装、无运行库依赖
 src/main.rs                   界面与绘制
 src/logic.rs                  五个模块的纯计算逻辑 + 单元测试
 assets/                       字体子集、应用图标
@@ -93,11 +95,11 @@ build.rs, app.rc              Windows 资源（图标、版本信息）
 cargo test --lib                     # 逻辑单元测试
 cargo build --release                # 本机
 
-# Windows 单文件 exe：MSVC 目标 + 静态 CRT（与能正常打开的版本一致）
-rustup target add x86_64-pc-windows-msvc
+# Windows 单文件 exe：MSVC 目标 + 静态 CRT，需 rustc 1.77.2（Win7 兼容下限）
+rustup toolchain install 1.77.2 --target x86_64-pc-windows-msvc
 cargo install cargo-xwin --locked
 RUSTFLAGS="-C target-feature=+crt-static" \
-  cargo xwin build --release --target x86_64-pc-windows-msvc
+  cargo +1.77.2 xwin build --release --locked --target x86_64-pc-windows-msvc
 ```
 
 Windows 构建时 `build.rs` 用 `windres`（msvc 目标加 `--target pe-x86-64`）编译 `app.rc`，把图标与版本信息写进 exe，所以交叉编译环境需要把 mingw 的 `bin` 目录放进 PATH。
