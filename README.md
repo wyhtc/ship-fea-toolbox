@@ -1,4 +1,4 @@
-# 船舶有限元工具箱 v1.0.6
+# 船舶有限元工具箱 v1.0.8（test 分支）
 
 把日常做锚系泊 / 舵系 / 基座结构校核时零散用到的几个小工具合并成了一个 Windows 程序，Rust + egui 原生实现，单文件、不联网、不写注册表。
 
@@ -78,10 +78,20 @@ H  = hw + tf
 - 所有计算本地完成，输入即算（分力 / 板厚 / 球扁钢），坐标页点「开始转换」或 Ctrl+Enter
 - 图标全部为程序内矢量自绘，不依赖外部素材；按钮为固定尺寸自绘控件，不受系统字体度量影响
 
+## 字体
+
+优先调用系统字体，字形与系统里其他程序一致：
+
+- Windows 依次探测 `C:\Windows\Fonts\msyh.ttc`（微软雅黑）、`msyh.ttf`（老版雅黑）、`Deng.ttf`（等线，Win10+）、`simhei.ttf`（黑体）、`simsun.ttc`（宋体）
+- 其他系统依次探测 Noto Sans CJK（简体 face）、文泉驿微米黑/正黑、AR PL UMing
+- 环境变量 `SHIPFEA_FONT=路径[#face索引]` 可指定任意 ttf/ttc，例如 `SHIPFEA_FONT=D:\fonts\SourceHanSansSC-Regular.otf`
+- 一个系统字体都没有时，退回程序内嵌的 Noto Sans CJK 子集（只含界面用字），保证仍能显示中文
+- 加载前会先用 ab_glyph 解析一遍，解析失败自动跳过下一个候选，不会因为坏字体启动崩溃
+
 ## 文件
 
 ```
-船舶有限元工具箱_v1.0.6.exe   直接双击运行，无需安装、无运行库依赖
+船舶有限元工具箱_v1.0.8.exe   直接双击运行，无需安装、无运行库依赖
 src/main.rs                   界面与绘制
 src/logic.rs                  五个模块的纯计算逻辑 + 单元测试
 assets/                       字体子集、应用图标

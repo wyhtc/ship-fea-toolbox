@@ -1320,19 +1320,94 @@ impl eframe::App for App {
 }
 
 // ==================== 字体与样式 ====================
+/// 系统字体候选。按顺序探测，第一个能解析成功的就用它。
+struct FontCand {
+    path: &'static str,
+    /// .ttc 字体集合里的第几个 face（.ttf 恒为 0）
+    index: u32,
+}
+
+const WIN_FONTS: &[FontCand] = &[
+    FontCand { path: r"C:\Windows\Fonts\msyh.ttc", index: 0 },   // 微软雅黑（Vista 起自带）
+    FontCand { path: r"C:\Windows\Fonts\msyh.ttf", index: 0 },   // 老版单文件雅黑
+    FontCand { path: r"C:\Windows\Fonts\Deng.ttf", index: 0 },   // 等线（Win10 起）
+    FontCand { path: r"C:\Windows\Fonts\simhei.ttf", index: 0 }, // 黑体
+    FontCand { path: r"C:\Windows\Fonts\simsun.ttc", index: 0 }, // 宋体（最后兜底）
+];
+
+const UNIX_FONTS: &[FontCand] = &[
+    FontCand { path: "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", index: 2 }, // SC
+    FontCand { path: "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc", index: 0 },
+    FontCand { path: "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", index: 0 },
+    FontCand { path: "/usr/share/fonts/truetype/arphic/uming.ttc", index: 0 },
+];
+
+fn font_candidates() -> &'static [FontCand] {
+    if cfg!(windows) { WIN_FONTS } else { UNIX_FONTS }
+}
+
+/// 读字体文件并确认能解析：epaint 解析失败会直接 panic，所以先自己试一遍。
+fn load_font_file(path: &str, index: u32) -> Option<Vec<u8>> {
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.len() < 1024 {
+        return None;
+    }
+    ab_glyph::FontVec::try_from_vec_and_index(bytes.clone(), index).ok()?;
+    Some(bytes)
+}
+
+/// 探测系统字体：`SHIPFEA_FONT=路径[#face索引]` 优先，其次按平台候选表。
+fn pick_system_font() -> Option<(String, Vec<u8>, u32)> {
+    if let Some(spec) = std::env::var_os("SHIPFEA_FONT") {
+        let spec = spec.to_string_lossy().to_string();
+        let (path, index) = match spec.rsplit_once('#') {
+            Some((p, i)) => (p.to_string(), i.parse::<u32>().unwrap_or(0)),
+            None => (spec, 0),
+        };
+        if let Some(bytes) = load_font_file(&path, index) {
+            return Some((path, bytes, index));
+        }
+        diag(&format!("font: 指定的系统字体不可用 -> {path}"));
+    }
+    for c in font_candidates() {
+        if let Some(bytes) = load_font_file(c.path, c.index) {
+            return Some((c.path.to_string(), bytes, c.index));
+        }
+    }
+    None
+}
+
 fn install_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
+    // 1) 系统字体优先：字形跟系统里别的程序一致，也不受内嵌子集字数限制
+    let mut used = "内嵌子集".to_string();
+    if let Some((path, bytes, index)) = pick_system_font() {
+        let mut data = egui::FontData::from_owned(bytes);
+        data.index = index;
+        fonts.font_data.insert("ui".to_owned(), data.into());
+        if let Some(list) = fonts.families.get_mut(&FontFamily::Proportional) {
+            list.insert(0, "ui".to_owned());
+        }
+        if let Some(list) = fonts.families.get_mut(&FontFamily::Monospace) {
+            list.push("ui".to_owned());
+        }
+        used = format!("{path}#{index}");
+    }
+    // 2) 内嵌子集兜底：系统字体一个都找不到时中文仍有字形
     fonts.font_data.insert(
         "cjk".to_owned(),
         egui::FontData::from_static(CJK_FONT).into(),
     );
+    let cjk_at = if used == "内嵌子集" { 0 } else { 1 };
     if let Some(list) = fonts.families.get_mut(&FontFamily::Proportional) {
-        list.insert(0, "cjk".to_owned());
+        let at = cjk_at.min(list.len());
+        list.insert(at, "cjk".to_owned());
     }
     if let Some(list) = fonts.families.get_mut(&FontFamily::Monospace) {
         list.push("cjk".to_owned());
     }
     ctx.set_fonts(fonts);
+    diag(&format!("font: {used}"));
 }
 
 fn install_style(ctx: &egui::Context) {

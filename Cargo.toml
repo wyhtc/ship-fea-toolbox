@@ -1,6 +1,6 @@
 [package]
 name = "ship_fea_toolbox"
-version = "1.0.7"
+version = "1.0.8"
 edition = "2021"
 rust-version = "1.77"
 description = "船舶有限元工具箱（Rust 原生版）"
@@ -22,6 +22,8 @@ eframe = { version = "0.29.1", default-features = false, features = [
     "x11",
     "wayland",
 ] }
+# 只用来在装字体前校验文件能否解析（epaint 解析失败会 panic，这里必须先挡住）
+ab_glyph = "0.2.29"
 
 [profile.release]
 opt-level = "s"

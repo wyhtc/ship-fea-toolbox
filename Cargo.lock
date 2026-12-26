@@ -2035,8 +2035,9 @@ dependencies = [
 
 [[package]]
 name = "ship_fea_toolbox"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
+ "ab_glyph",
  "eframe",
 ]
 
