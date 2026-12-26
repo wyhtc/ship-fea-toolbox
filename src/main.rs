@@ -680,7 +680,8 @@ impl App {
 
                 ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
                     // bottom_up：先放的贴着底边。主题开关放最底部，两行提示在它上方
-                    ui.add_space(14.0);
+                    // 底部留白 24，和左右 16 的边距视觉上对齐（状态栏分割线就在下面）
+                    ui.add_space(24.0);
                     ui.horizontal(|ui| {
                         ui.add_space(16.0);
                         if let Some(m) = theme_switch(ui, theme_mode()) {
