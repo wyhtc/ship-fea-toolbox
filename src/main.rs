@@ -78,6 +78,12 @@ fn readonly_fill() -> Color32 {
 // ==================== 嵌入资源 ====================
 const APP_ICON_RGBA: &[u8] = include_bytes!("../assets/icon_256.rgba");
 const APP_ICON_SIZE: u32 = 256;
+/// 界面整体缩放：14 pt 正文 × 1.15 ≈ 16 pt 观感，可用 SHIPFEA_ZOOM 覆盖
+const ZOOM_DEFAULT: f32 = 1.15;
+
+/// 按 1.15 倍排好的初始窗口尺寸（逻辑点），小屏会在首帧自动收窄
+const WINDOW_SIZE: [f32; 2] = [1270.0, 934.0];
+
 /// 界面默认字体：阿里巴巴普惠体 3.0 55 Regular 的子集（只含界面用字，约 120 KB）
 const UI_FONT: &[u8] = include_bytes!("../assets/font_puhui.ttf");
 
@@ -269,6 +275,8 @@ struct App {
     status: String,
     tone: Tone,
     dialog: Option<(String, String)>,
+    /// 首帧按显示器可用区域收一次窗口尺寸
+    fitted: bool,
 }
 
 impl App {
@@ -285,6 +293,7 @@ impl App {
             status: "就绪".to_string(),
             tone: Tone::Ok,
             dialog: None,
+            fitted: false,
         }
     }
 
@@ -819,7 +828,7 @@ impl App {
                         ui.add_space(3.0);
                         ui.label(
                             RichText::new(format!(
-                                "hw = {} mm　　α = {:.4}",
+                                "hw = {} mm    α = {:.4}",
                                 logic::fmt2(r.hw),
                                 r.alpha
                             ))
@@ -906,7 +915,7 @@ impl App {
             card_header(
                 ui,
                 "截面示意",
-                Some("左：球扁钢　右：等效角钢（几何尺寸按比例，厚度见上方 t1 / t2）"),
+                Some("左：球扁钢    右：等效角钢（几何尺寸按比例，厚度见上方 t1 / t2）"),
                 None,
             );
             ui.add_space(2.0);
@@ -1240,6 +1249,21 @@ impl eframe::App for App {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // 首帧：窗口按 1.15 倍排好，若显示器可用区域不够就收一次，避免底边跑到屏幕外
+        if !self.fitted {
+            self.fitted = true;
+            if let Some(ms) = ctx.input(|i| i.viewport().monitor_size) {
+                let avail = egui::vec2(ms.x - 40.0, ms.y - 90.0);
+                let want = egui::vec2(WINDOW_SIZE[0], WINDOW_SIZE[1]);
+                if want.x > avail.x || want.y > avail.y {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+                        want.x.min(avail.x).max(1010.0),
+                        want.y.min(avail.y).max(720.0),
+                    )));
+                    diag(&format!("window: 显示器 {ms:?}，窗口收窄到 {avail:?}"));
+                }
+            }
+        }
         let mut jump: Option<usize> = None;
         ctx.input_mut(|i| {
             if i.consume_key(egui::Modifiers::CTRL, egui::Key::Num1) {
@@ -1429,22 +1453,23 @@ fn install_fonts(ctx: &egui::Context) {
     }
     ctx.set_fonts(fonts);
 
-    // 可选整体放大：字形按更多像素渲染，边缘更干净（代价是界面元素一并变大）
-    let mut zoom = String::new();
+    // 整体缩放：默认 1.15，正文 14 pt 视觉约 16 pt，字形也按更大像素光栅化（更锐）
+    let mut zoom = ZOOM_DEFAULT;
     if let Some(z) = std::env::var_os("SHIPFEA_ZOOM") {
         if let Ok(z) = z.to_string_lossy().trim().parse::<f32>() {
             if (0.5..=3.0).contains(&z) {
-                ctx.set_zoom_factor(z);
-                zoom = format!("，zoom={z}");
+                zoom = z;
             }
         }
     }
+    ctx.set_zoom_factor(zoom);
     diag(&format!(
-        "font: 普惠体子集{}，系统补字={}，用户指定={}{zoom}",
+        "font: 普惠体子集{}，系统补字={}，用户指定={}",
         if order.first().map(|s| s == "custom").unwrap_or(false) { "(被替换)" } else { "" },
         sys_font.as_deref().unwrap_or("无"),
         env_font.as_deref().unwrap_or("无"),
     ));
+    diag(&format!("ui: zoom={zoom}"));
 }
 
 fn install_style(ctx: &egui::Context) {
@@ -2614,7 +2639,7 @@ fn main() {
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Glow,
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1104.0, 812.0])
+            .with_inner_size(WINDOW_SIZE)
             .with_min_inner_size([1010.0, 720.0])
             .with_icon(icon)
             .with_transparent(true)
