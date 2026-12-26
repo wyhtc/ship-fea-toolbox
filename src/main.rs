@@ -1,0 +1,2361 @@
+//! 船舶有限元工具箱（Rust + egui 版）
+//!
+//! 把四个常用的船体结构小工具合并到一个窗口里：
+//! 分力计算器、有限元锚泊计算板厚、球扁钢等效角钢、PATRAN 线型坐标提取。
+//! 界面沿用同系列工具的扁平卡片风格：左侧图标导航、白卡片分区、结果只读区、状态栏反馈。
+
+#![cfg_attr(
+    all(not(debug_assertions), not(feature = "console")),
+    windows_subsystem = "windows"
+)]
+
+use eframe::egui::{
+    self, pos2, vec2, Align, Align2, Color32, FontFamily, FontId, Layout, Margin, Pos2, Rect,
+    Response, RichText, Rounding, Sense, Shape, Stroke, TextStyle, Vec2,
+};
+use toolbox_core as logic;
+
+// ==================== 主题色 ====================
+const BG: Color32 = Color32::from_rgb(0xF2, 0xF4, 0xF8);
+const CARD: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF);
+const BORDER: Color32 = Color32::from_rgb(0xE2, 0xE7, 0xF0);
+const FIELD_BG: Color32 = Color32::from_rgb(0xF2, 0xF5, 0xFA);
+const READONLY_BG: Color32 = Color32::from_rgb(0xEF, 0xF3, 0xF9);
+const FIELD_BORDER: Color32 = Color32::from_rgb(0xC2, 0xCE, 0xE2);
+const FIELD_BORDER_HOVER: Color32 = Color32::from_rgb(0x8F, 0xA3, 0xC6);
+const TEXT: Color32 = Color32::from_rgb(0x1B, 0x21, 0x30);
+const MUTED: Color32 = Color32::from_rgb(0x78, 0x82, 0x9A);
+const FAINT: Color32 = Color32::from_rgb(0xA3, 0xAB, 0xBB);
+const SCROLL_HANDLE: Color32 = Color32::from_rgb(0xC2, 0xCE, 0xE2);
+const SCROLL_HANDLE_HOVER: Color32 = Color32::from_rgb(0x8F, 0xA3, 0xC6);
+const ACCENT: Color32 = Color32::from_rgb(0x2F, 0x6B, 0xFF);
+const ACCENT_DARK: Color32 = Color32::from_rgb(0x1E, 0x53, 0xDA);
+const ACCENT_LIGHT: Color32 = Color32::from_rgb(0xEA, 0xF0, 0xFF);
+const HOVER: Color32 = Color32::from_rgb(0xE9, 0xEE, 0xF8);
+const GREEN: Color32 = Color32::from_rgb(0x0F, 0xA9, 0x68);
+const TEAL: Color32 = Color32::from_rgb(0x0E, 0x9B, 0x8A);
+const AUTHOR: &str = "王岩浩";
+
+// ==================== 嵌入资源 ====================
+const APP_ICON_RGBA: &[u8] = include_bytes!("../assets/icon_256.rgba");
+const APP_ICON_SIZE: u32 = 256;
+const CJK_FONT: &[u8] = include_bytes!("../assets/font_subset.otf");
+
+// ==================== 页面 ====================
+const PAGES: [&str; 5] = [
+    "线型坐标提取",
+    "球扁钢等效",
+    "板厚计算",
+    "分力计算器",
+    "螺栓有效面积",
+];
+const PAGE_SUBS: [&str; 5] = [
+    "PATRAN 水线面 / 横剖面 / 纵剖面坐标批量换算",
+    "球扁钢按 CSR 规则等效为角钢，直接给出建模尺寸",
+    "按锚泊腐蚀余量折算净板厚",
+    "按夹角把合力分解为水平 / 垂直分力",
+    "常用粗牙螺纹的有效直径与螺纹处有效面积",
+];
+
+#[derive(Clone, Copy, PartialEq)]
+enum Icon {
+    Force,
+    Plate,
+    Bulb,
+    Lines,
+    Bolt,
+}
+
+const ICONS: [Icon; 5] = [
+    Icon::Lines,
+    Icon::Bulb,
+    Icon::Plate,
+    Icon::Force,
+    Icon::Bolt,
+];
+
+#[derive(Clone, Copy)]
+enum Tone {
+    Ok,
+    Neutral,
+}
+
+// ==================== 各模块状态 ====================
+struct ForceState {
+    force: String,
+    angle: String,
+}
+
+impl Default for ForceState {
+    fn default() -> Self {
+        Self {
+            force: String::new(),
+            angle: "30".to_string(),
+        }
+    }
+}
+
+struct PlateState {
+    t: String,
+}
+
+impl Default for PlateState {
+    fn default() -> Self {
+        Self {
+            t: "14".to_string(),
+        }
+    }
+}
+
+struct BulbState {
+    h: String,
+    t: String,
+    /// 0 无腐蚀扣除 / 1 锚泊 / 2 系泊
+    mode: usize,
+}
+
+impl Default for BulbState {
+    fn default() -> Self {
+        Self {
+            h: "200".to_string(),
+            t: "10".to_string(),
+            mode: 0,
+        }
+    }
+}
+
+const LINE_MODES: [&str; 3] = ["水线面", "横剖面", "纵剖面"];
+
+#[derive(Clone, Copy, PartialEq)]
+enum FieldKind {
+    Float,
+    Int,
+    Text,
+}
+
+struct LineFieldDef {
+    label: &'static str,
+    default: &'static str,
+    kind: FieldKind,
+}
+
+fn line_fields(mode: usize) -> [LineFieldDef; 3] {
+    match mode {
+        0 => [
+            LineFieldDef { label: "X 偏移", default: "0", kind: FieldKind::Float },
+            LineFieldDef { label: "Y 偏移", default: "0", kind: FieldKind::Float },
+            LineFieldDef { label: "自定义 Z", default: "0", kind: FieldKind::Text },
+        ],
+        1 => [
+            LineFieldDef { label: "自定义 X", default: "0", kind: FieldKind::Int },
+            LineFieldDef { label: "Y 偏移", default: "0", kind: FieldKind::Float },
+            LineFieldDef { label: "Z 偏移", default: "0", kind: FieldKind::Float },
+        ],
+        _ => [
+            LineFieldDef { label: "X 偏移", default: "0", kind: FieldKind::Float },
+            LineFieldDef { label: "自定义 Y", default: "0", kind: FieldKind::Text },
+            LineFieldDef { label: "Z 偏移", default: "0", kind: FieldKind::Float },
+        ],
+    }
+}
+
+fn line_hint(mode: usize) -> &'static str {
+    match mode {
+        0 => "把水线点换算到目标 Z 平面",
+        1 => "固定 X，点序自动反转",
+        _ => "固定 Y，X / Z 平移",
+    }
+}
+
+fn line_sample(mode: usize) -> &'static str {
+    match mode {
+        0 => "X= 1200.50  Y= -32.40\nX= 1240.00  Y= -30.10\nX= 1280.00  Y= -27.60\nX= 1320.00  Y= -24.90\nX= 1360.00  Y= -22.10\nX= 1400.00  Y= -19.20\nX= 1440.00  Y= -16.30\nX= 1480.00  Y= -13.40",
+        1 => "Y= 3400.00  Z= -18.20\nY= 3480.00  Z= -15.60\nY= 3560.00  Z= -12.90\nY= 3640.00  Z= -10.10\nY= 3720.00  Z= -7.40\nY= 3800.00  Z= -4.60",
+        _ => "X= 3200.00  Z= -2.40\nX= 3280.00  Z= -2.30\nX= 3360.00  Z= -2.20\nX= 3440.00  Z= -2.10\nX= 3520.00  Z= -2.00\nX= 3600.00  Z= -1.90",
+    }
+}
+
+struct LineTab {
+    fields: [String; 3],
+    raw: String,
+    result: String,
+    count: usize,
+    abs_y: bool,
+}
+
+impl LineTab {
+    fn new(mode: usize) -> Self {
+        let defs = line_fields(mode);
+        Self {
+            fields: [
+                defs[0].default.to_string(),
+                defs[1].default.to_string(),
+                defs[2].default.to_string(),
+            ],
+            raw: String::new(),
+            result: String::new(),
+            count: 0,
+            abs_y: false,
+        }
+    }
+}
+
+struct LinesState {
+    mode: usize,
+    tabs: [LineTab; 3],
+    /// 由快捷键置位，页面渲染时消费
+    pending_convert: bool,
+    pending_copy: bool,
+}
+
+impl Default for LinesState {
+    fn default() -> Self {
+        Self {
+            mode: 0,
+            tabs: [LineTab::new(0), LineTab::new(1), LineTab::new(2)],
+            pending_convert: false,
+            pending_copy: false,
+        }
+    }
+}
+
+// ==================== 应用 ====================
+struct App {
+    page: usize,
+    force: ForceState,
+    plate: PlateState,
+    bulb: BulbState,
+    lines: LinesState,
+    status: String,
+    tone: Tone,
+    dialog: Option<(String, String)>,
+}
+
+impl App {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        install_fonts(&cc.egui_ctx);
+        install_style(&cc.egui_ctx);
+        Self {
+            page: 0,
+            force: ForceState::default(),
+            plate: PlateState::default(),
+            bulb: BulbState::default(),
+            lines: LinesState::default(),
+            status: "就绪".to_string(),
+            tone: Tone::Ok,
+            dialog: None,
+        }
+    }
+
+    fn set_status(&mut self, text: impl Into<String>, tone: Tone) {
+        self.status = text.into();
+        self.tone = tone;
+    }
+
+    fn error(&mut self, title: &str, message: impl Into<String>) {
+        self.dialog = Some((title.to_string(), message.into()));
+    }
+
+    // ---------- 侧边栏 ----------
+    fn sidebar(&mut self, ctx: &egui::Context) {
+        let mut switch_to: Option<usize> = None;
+        egui::SidePanel::left("nav")
+            .exact_width(214.0)
+            .resizable(false)
+            .frame(egui::Frame::none().fill(CARD))
+            .show(ctx, |ui| {
+                ui.add_space(18.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(16.0);
+                    let (rect, _) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::hover());
+                    draw_logo(ui.painter(), rect);
+                    ui.add_space(2.0);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.label(RichText::new("船舶有限元工具箱").size(14.5).color(TEXT));
+                        ui.label(
+                            RichText::new(format!("Ship FEA Toolbox v{}", env!("CARGO_PKG_VERSION")))
+                                .size(10.5)
+                                .color(FAINT),
+                        );
+                    });
+                });
+
+                ui.add_space(18.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(16.0);
+                    ui.label(RichText::new("功能模块").size(11.0).color(FAINT));
+                });
+                ui.add_space(6.0);
+
+                for (i, title) in PAGES.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.add_space(10.0);
+                        let w = ui.available_width() - 10.0;
+                        let (rect, resp) = ui.allocate_exact_size(vec2(w, 40.0), Sense::click());
+                        let selected = self.page == i;
+                        let fill = if selected {
+                            ACCENT_LIGHT
+                        } else if resp.hovered() {
+                            HOVER
+                        } else {
+                            Color32::TRANSPARENT
+                        };
+                        if fill != Color32::TRANSPARENT {
+                            ui.painter().rect_filled(rect, Rounding::same(9.0), fill);
+                        }
+                        let color = if selected { ACCENT } else { MUTED };
+                        let icon_rect = Rect::from_center_size(
+                            pos2(rect.left() + 22.0, rect.center().y),
+                            vec2(18.0, 18.0),
+                        );
+                        draw_icon(ui.painter(), icon_rect, ICONS[i], color);
+                        ui.painter().text(
+                            pos2(rect.left() + 40.0, rect.center().y),
+                            Align2::LEFT_CENTER,
+                            title,
+                            FontId::new(13.5, FontFamily::Proportional),
+                            if selected { ACCENT } else { TEXT },
+                        );
+                        if resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if resp.clicked() && !selected {
+                            switch_to = Some(i);
+                        }
+                    });
+                    ui.add_space(2.0);
+                }
+
+                ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+                    ui.add_space(14.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(16.0);
+                        ui.label(
+                            RichText::new("单文件 · 无运行库依赖")
+                                .size(10.5)
+                                .color(FAINT),
+                        );
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(16.0);
+                        ui.label(
+                            RichText::new("Ctrl+1…5 切换模块")
+                                .size(10.5)
+                                .color(FAINT),
+                        );
+                    });
+                });
+            });
+
+        egui::SidePanel::left("nav_sep")
+            .exact_width(1.0)
+            .resizable(false)
+            .frame(egui::Frame::none().fill(BORDER))
+            .show(ctx, |_| {});
+
+        if let Some(i) = switch_to {
+            self.page = i;
+            self.set_status("就绪", Tone::Ok);
+        }
+    }
+
+    // ---------- 状态栏 ----------
+    fn status_bar(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::bottom("status_sep")
+            .exact_height(1.0)
+            .frame(egui::Frame::none().fill(BORDER))
+            .show(ctx, |_| {});
+
+        egui::TopBottomPanel::bottom("status")
+            .exact_height(30.0)
+            .frame(egui::Frame::none().fill(CARD).inner_margin(Margin {
+                left: 16.0,
+                right: 16.0,
+                top: 0.0,
+                bottom: 0.0,
+            }))
+            .show(ctx, |ui| {
+                let color = match self.tone {
+                    Tone::Ok => GREEN,
+                    Tone::Neutral => MUTED,
+                };
+                ui.horizontal_centered(|ui| {
+                    ui.label(RichText::new("●").size(10.0).color(color));
+                    ui.label(RichText::new(&self.status).size(12.0).color(MUTED));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("作者 {} · {}", AUTHOR, env!("BUILD_DATE")))
+                                .size(12.0)
+                                .color(FAINT),
+                        )
+                        .on_hover_text("四个模块均为本地计算，不联网、不写注册表");
+                    });
+                });
+            });
+    }
+
+    // ---------- 页头 ----------
+    fn page_header(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 3.0;
+                ui.label(RichText::new(PAGES[self.page]).size(19.0).color(TEXT));
+                ui.label(RichText::new(PAGE_SUBS[self.page]).size(12.0).color(MUTED));
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                egui::Frame::none()
+                    .fill(ACCENT_LIGHT)
+                    .rounding(Rounding::same(6.0))
+                    .inner_margin(Margin::symmetric(10.0, 4.0))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!("Rust 原生 v{}", env!("CARGO_PKG_VERSION")))
+                                .size(12.0)
+                                .color(ACCENT),
+                        );
+                    });
+            });
+        });
+    }
+
+    // ---------- 页 1：分力计算器 ----------
+    fn page_force(&mut self, ui: &mut egui::Ui) {
+        let mut copied = false;
+        let mut status: Option<String> = None;
+        let st = &mut self.force;
+
+        card(ui, (16.0, 14.0), |ui| {
+            card_header(ui, "输入参数", Some("逆时针为正，0° 为水平向右"), None);
+            ui.add_space(10.0);
+            ui.columns(2, |cols| {
+                labeled_field(&mut cols[0], "合力 F（kN）", &mut st.force);
+                labeled_field(&mut cols[1], "与水平线夹角 θ（°）", &mut st.angle);
+            });
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("常用角度").size(11.5).color(FAINT));
+                for a in [0, 15, 30, 45, 60, 90] {
+                    if chip(ui, &format!("{}°", a)) {
+                        st.angle = format!("{}", a);
+                    }
+                }
+            });
+        });
+
+        ui.add_space(12.0);
+
+        let f = logic::parse_f64(&st.force);
+        let ang = logic::parse_f64(&st.angle);
+        let valid = matches!((f, ang), (Some(v), Some(_)) if v > 0.0);
+        let (mut fx, mut fy) = (0.0, 0.0);
+        if let (Some(v), Some(a)) = (f, ang) {
+            let (x, y) = logic::force_components(v, a);
+            fx = x;
+            fy = y;
+            if v <= 0.0 {
+                status = Some("合力需大于 0".to_string());
+            }
+        } else if !st.force.trim().is_empty() {
+            status = Some("请输入有效的数字（合力、角度）".to_string());
+        }
+
+        card(ui, (16.0, 14.0), |ui| {
+            card_header(
+                ui,
+                "分力结果",
+                None,
+                Some(RichText::new("结果与输入同单位").size(12.0).color(MUTED).into()),
+            );
+            ui.add_space(10.0);
+            ui.horizontal_top(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(252.0);
+                    metric_box(
+                        ui,
+                        "水平向右分力 Fx",
+                        if valid { logic::fmt2(fx) } else { "--".into() },
+                        "kN",
+                        ACCENT,
+                    );
+                    ui.add_space(8.0);
+                    metric_box(
+                        ui,
+                        "垂直向下分力 Fy",
+                        if valid { logic::fmt2(fy) } else { "--".into() },
+                        "kN",
+                        TEAL,
+                    );
+                    ui.add_space(10.0);
+                    let check = if valid {
+                        format!(
+                            "校核：√(Fx² + Fy²) = {} kN，与合力一致",
+                            logic::fmt2((fx * fx + fy * fy).sqrt())
+                        )
+                    } else {
+                        "输入合力与角度后自动计算，无需点按钮".to_string()
+                    };
+                    ui.label(RichText::new(check).size(11.5).color(FAINT));
+                    ui.add_space(6.0);
+                    if secondary_button(ui, "复制结果").clicked() && valid {
+                        copy_text(
+                            ui,
+                            format!(
+                                "F = {} kN，θ = {}°\nFx = {} kN（水平向右）\nFy = {} kN（垂直向下）",
+                                logic::fmt2(f.unwrap_or(0.0)),
+                                logic::fmt2(ang.unwrap_or(0.0)),
+                                logic::fmt2(fx),
+                                logic::fmt2(fy)
+                            ),
+                        );
+                        copied = true;
+                    }
+                });
+                ui.add_space(14.0);
+                draw_force_diagram(ui, f.unwrap_or(0.0), ang.unwrap_or(0.0), valid);
+            });
+        });
+
+        if copied {
+            self.set_status("分力结果已复制到剪贴板", Tone::Ok);
+        } else if let Some(m) = status {
+            self.set_status(m, Tone::Neutral);
+        }
+    }
+
+    // ---------- 页 2：板厚计算 ----------
+    fn page_plate(&mut self, ui: &mut egui::Ui) {
+        let res = logic::parse_f64(&self.plate.t).and_then(logic::plate_thickness);
+        let mut copied = false;
+
+        card(ui, (16.0, 14.0), |ui| {
+            card_header(
+                ui,
+                "输入参数",
+                Some("输入锚泊校核用原始板厚，按腐蚀余量折算净板厚"),
+                None,
+            );
+            ui.add_space(10.0);
+            ui.columns(2, |cols| {
+                labeled_field(&mut cols[0], "板厚 t（mm）", &mut self.plate.t);
+                cols[1].add_space(24.0);
+                cols[1].label(
+                    RichText::new("例：14 → t_c 1.90、t_net 12.10")
+                        .size(11.5)
+                        .color(FAINT),
+                );
+            });
+        });
+
+        ui.add_space(12.0);
+
+        card(ui, (16.0, 14.0), |ui| {
+            card_header(
+                ui,
+                "计算结果",
+                Some("锚泊腐蚀板厚扣除"),
+                Some(
+                    RichText::new("t_net = t − t_c")
+                        .size(12.0)
+                        .color(MUTED)
+                        .into(),
+                ),
+            );
+            ui.add_space(10.0);
+            let pick = |f: fn(&logic::PlateResult) -> f64| {
+                res.map(|r| logic::fmt2(f(&r)))
+                    .unwrap_or_else(|| "--".into())
+            };
+            ui.columns(3, |cols| {
+                metric_box(&mut cols[0], "原始板厚 t", pick(|r| r.t), "mm", TEXT);
+                metric_box(&mut cols[1], "腐蚀余量 t_c", pick(|r| r.tc), "mm", MUTED);
+                metric_box(&mut cols[2], "净板厚 t_net", pick(|r| r.tnet), "mm", ACCENT);
+            });
+            ui.add_space(10.0);
+            if secondary_button(ui, "复制结果").clicked() {
+                let text = match res {
+                    Some(r) => format!(
+                        "板厚：t = {} mm，t_c = {} mm，t_net = {} mm",
+                        logic::fmt2(r.t),
+                        logic::fmt2(r.tc),
+                        logic::fmt2(r.tnet)
+                    ),
+                    None => "板厚：无有效输入".to_string(),
+                };
+                copy_text(ui, text);
+                copied = true;
+            }
+        });
+
+        ui.add_space(12.0);
+
+        ui.columns(2, |cols| {
+            card(&mut cols[0], (16.0, 14.0), |ui| {
+                card_header(ui, "扣除规则", Some("锚泊工况，与有限元锚泊计算一致"), None);
+                ui.add_space(8.0);
+                for line in [
+                    "t ≤ 10 mm：t_c = 1.5 mm",
+                    "t > 10 mm：t_c = 0.1 t + 0.5 mm，且不超过 3.2 mm",
+                    "净板厚 t_net = t − t_c；t ≤ 0 视为无效输入",
+                    "净板厚可直接用作锚泊工况板单元厚度",
+                ] {
+                    ui.label(RichText::new(line).size(11.5).color(MUTED));
+                    ui.add_space(4.0);
+                }
+            });
+
+            card(&mut cols[1], (16.0, 14.0), |ui| {
+                card_header(ui, "常用板厚速查", Some("t / t_c / t_net（mm）"), None);
+                ui.add_space(8.0);
+                let list = [
+                    6.0, 8.0, 10.0, 12.0, 14.0, 16.0, 18.0, 20.0, 22.0, 25.0, 28.0, 30.0, 32.0,
+                    35.0, 38.0, 40.0,
+                ];
+                ui.columns(2, |cols| {
+                    for (i, v) in list.iter().enumerate() {
+                        let col = &mut cols[i % 2];
+                        col.spacing_mut().item_spacing.y = 2.0;
+                        if let Some(r) = logic::plate_thickness(*v) {
+                            col.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                ui.label(
+                                    RichText::new(format!("t={:<3}", *v as i32))
+                                        .size(11.0)
+                                        .family(FontFamily::Monospace)
+                                        .color(MUTED),
+                                );
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} / {}",
+                                        logic::fmt2(r.tc),
+                                        logic::fmt2(r.tnet)
+                                    ))
+                                    .size(11.0)
+                                    .family(FontFamily::Monospace)
+                                    .color(TEXT),
+                                );
+                            });
+                        }
+                    }
+                });
+            });
+        });
+
+        if copied {
+            self.set_status("板厚结果已复制到剪贴板", Tone::Ok);
+        } else if res.is_none() && !self.plate.t.trim().is_empty() {
+            self.set_status("板厚必须为大于 0 的数字", Tone::Neutral);
+        }
+    }
+
+    // ---------- 页 5：螺栓有效面积 ----------
+    fn page_bolts(&mut self, ui: &mut egui::Ui) {
+        card(ui, (16.0, 14.0), |ui| {
+            card_header(
+                ui,
+                "螺栓有效直径与螺纹处有效面积",
+                Some("常用粗牙螺纹，de 为螺纹处有效直径，Ae 为有效截面积"),
+                None,
+            );
+            ui.add_space(10.0);
+            ui.columns(2, |cols| {
+                bolt_table(&mut cols[0], 0, 14);
+                bolt_table(&mut cols[1], 14, BOLTS.len());
+            });
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new("Ae ≈ π/4 × de²；表中数值取自常用规格表，可直接用于螺栓截面校核。")
+                    .size(11.5)
+                    .color(FAINT),
+            );
+        });
+    }
+
+    // ---------- 页 3：球扁钢等效角钢 ----------
+    fn page_bulb(&mut self, ui: &mut egui::Ui) {
+        let mut copied = false;
+        let st = &mut self.bulb;
+        let mode = match st.mode {
+            1 => logic::CorrosionMode::Mooring,
+            2 => logic::CorrosionMode::Berthing,
+            _ => logic::CorrosionMode::None,
+        };
+
+        card(ui, (16.0, 14.0), |ui| {
+            card_header(
+                ui,
+                "球扁钢规格",
+                Some("按 CSR / BV 规则等效为角钢，例 HP200×10 → 高度 200、腹板厚度 10"),
+                None,
+            );
+            ui.add_space(6.0);
+            ui.columns(2, |cols| {
+                labeled_field(&mut cols[0], "球扁钢高度 h'w（mm）", &mut st.h);
+                labeled_field(&mut cols[1], "腹板厚度 t'w（mm）", &mut st.t);
+            });
+            ui.add_space(7.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.label(
+                    RichText::new("腐蚀扣除方式（作用于 t1 / t2）")
+                        .size(11.5)
+                        .color(FAINT),
+                );
+                ui.add_space(2.0);
+                let modes = [
+                    logic::CorrosionMode::None,
+                    logic::CorrosionMode::Mooring,
+                    logic::CorrosionMode::Berthing,
+                ];
+                for (i, m) in modes.into_iter().enumerate() {
+                    if radio_chip(ui, m.label(), st.mode == i).clicked() {
+                        st.mode = i;
+                    }
+                }
+            });
+        });
+
+        ui.add_space(10.0);
+
+        let hp = logic::parse_f64(&st.h);
+        let tp = logic::parse_f64(&st.t);
+        let res = match (hp, tp) {
+            (Some(h), Some(t)) => logic::bulb_equivalent(h, t),
+            _ => None,
+        };
+        let tf_net = res.and_then(|r| logic::plate_net(r.tf, mode));
+        let tw_net = res.and_then(|r| logic::plate_net(r.tw, mode));
+        let suffix = if mode == logic::CorrosionMode::None { "" } else { "（扣后）" };
+
+        ui.columns(2, |cols| {
+            card(&mut cols[0], (16.0, 14.0), |ui| {
+                card_header(ui, "等效角钢参数", Some(mode.label()), None);
+                ui.add_space(8.0);
+                match res {
+                    Some(r) => {
+                        ui.columns(2, |c| {
+                            metric_box(&mut c[0], "bf（翼板宽度 W）", logic::fmt2(r.bf), "mm", TEXT);
+                            metric_box(&mut c[1], "H（hw + tf）", logic::fmt2(r.h), "mm", TEXT);
+                        });
+                        ui.add_space(8.0);
+                        let net = |v: Option<logic::PlateResult>, ori: f64| {
+                            v.map(|x| logic::fmt2(x.tnet))
+                                .unwrap_or_else(|| logic::fmt2(ori))
+                        };
+                        ui.columns(2, |c| {
+                            metric_box(
+                                &mut c[0],
+                                &format!("t1 翼板厚度{}", suffix),
+                                net(tf_net, r.tf),
+                                "mm",
+                                ACCENT,
+                            );
+                            metric_box(
+                                &mut c[1],
+                                &format!("t2 腹板厚度{}", suffix),
+                                net(tw_net, r.tw),
+                                "mm",
+                                ACCENT,
+                            );
+                        });
+                        ui.add_space(7.0);
+                        let cap = match (tf_net, tw_net) {
+                            (Some(a), Some(b)) if mode != logic::CorrosionMode::None => format!(
+                                "tf {} − {} ； tw {} − {}",
+                                logic::fmt2(r.tf),
+                                logic::fmt2(a.tc),
+                                logic::fmt2(r.tw),
+                                logic::fmt2(b.tc)
+                            ),
+                            _ => format!(
+                                "tf {} ； tw {}",
+                                logic::fmt2(r.tf),
+                                logic::fmt2(r.tw)
+                            ),
+                        };
+                        ui.label(RichText::new(cap).size(11.0).color(FAINT));
+                        ui.add_space(3.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "hw = {} mm　　α = {:.4}",
+                                logic::fmt2(r.hw),
+                                r.alpha
+                            ))
+                            .size(12.0)
+                            .color(MUTED),
+                        );
+                        if r.tf <= 0.0 || r.hw <= 0.0 {
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new("高度过小，等效翼板厚度非正，请核对规格")
+                                    .size(11.5)
+                                    .color(ACCENT),
+                            );
+                        }
+                        ui.add_space(8.0);
+                        if secondary_button(ui, "复制结果").clicked() {
+                            let line = |name: &str, ori: f64, v: Option<logic::PlateResult>| {
+                                match v {
+                                    Some(x) if mode != logic::CorrosionMode::None => format!(
+                                        "{} = {} → {} mm（扣 {}）",
+                                        name,
+                                        logic::fmt2(ori),
+                                        logic::fmt2(x.tnet),
+                                        logic::fmt2(x.tc)
+                                    ),
+                                    _ => format!("{} = {} mm", name, logic::fmt2(ori)),
+                                }
+                            };
+                            copy_text(
+                                ui,
+                                format!(
+                                    "球扁钢 HP{}×{} → 等效角钢（{}）\nbf(W)    = {} mm\n{}\n{}\nH(hw+tf) = {} mm\nhw       = {} mm\nα        = {:.4}",
+                                    logic::fmt2(r.h_prime),
+                                    logic::fmt2(r.t_prime),
+                                    mode.label(),
+                                    logic::fmt2(r.bf),
+                                    line("tf(t1)   ", r.tf, tf_net),
+                                    line("tw(t2)   ", r.tw, tw_net),
+                                    logic::fmt2(r.h),
+                                    logic::fmt2(r.hw),
+                                    r.alpha
+                                ),
+                            );
+                            copied = true;
+                        }
+                    }
+                    None => {
+                        ui.label(
+                            RichText::new("请输入有效的高度与腹板厚度")
+                                .size(12.5)
+                                .color(FAINT),
+                        );
+                    }
+                }
+            });
+
+            card(&mut cols[1], (16.0, 14.0), |ui| {
+                card_header(ui, "换算公式", Some("IACS CSR · BV NR467"), None);
+                ui.add_space(10.0);
+                formula_line(ui, "hw", "h'w − h'w / 9.2 + 2");
+                formula_line(ui, "tf", "h'w / 9.2 − 2");
+                formula_line(ui, "tw", "t'w");
+                formula_line(ui, "bf", "α × (t'w + h'w / 6.7 − 2)");
+                formula_line(ui, "α", "1.1 + ((120 − h'w)/3000)²");
+                formula_line(ui, "", "h'w > 120 时 α = 1.0");
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("H = hw + tf；α 为小规格球扁钢的翼板宽度扩大系数。")
+                        .size(11.5)
+                        .color(FAINT),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!("t1 / t2 扣除规则：{}", corrosion_rule_short(mode)))
+                        .size(11.0)
+                        .color(FAINT),
+                );
+            });
+        });
+
+        ui.add_space(10.0);
+
+        card(ui, (16.0, 10.0), |ui| {
+            card_header(
+                ui,
+                "截面示意",
+                Some("左：球扁钢　右：等效角钢（几何尺寸按比例，厚度见上方 t1 / t2）"),
+                None,
+            );
+            ui.add_space(2.0);
+            draw_bulb_diagram(ui, res);
+        });
+
+        if copied {
+            self.set_status("等效角钢参数已复制到剪贴板", Tone::Ok);
+        } else if res.is_none() && !(st.h.trim().is_empty() && st.t.trim().is_empty()) {
+            self.set_status("高度与腹板厚度需为大于 0 的数字", Tone::Neutral);
+        }
+    }
+
+    // ---------- 页 4：线型坐标提取 ----------
+    fn page_lines(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let mode = self.lines.mode;
+        let mut status: Option<(String, Tone)> = None;
+        let mut dialog: Option<(String, String)> = None;
+        let mut do_convert = std::mem::take(&mut self.lines.pending_convert);
+        let mut do_copy = std::mem::take(&mut self.lines.pending_copy);
+        let mut do_clear = false;
+        let mut do_sample = false;
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for (i, title) in LINE_MODES.iter().enumerate() {
+                if tab_button(ui, title, mode == i).clicked() && mode != i {
+                    self.lines.mode = i;
+                    status = Some(("就绪".to_string(), Tone::Ok));
+                }
+            }
+        });
+        ui.add_space(10.0);
+
+        let defs = line_fields(mode);
+
+        card(ui, (16.0, 13.0), |ui| {
+            card_header(ui, "坐标参数", Some(line_hint(mode)), None);
+            ui.add_space(8.0);
+            let tab = &mut self.lines.tabs[mode];
+            ui.columns(3, |cols| {
+                for i in 0..3 {
+                    labeled_field(&mut cols[i], defs[i].label, &mut tab.fields[i]);
+                }
+            });
+            if mode == 1 {
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    let tab = &mut self.lines.tabs[mode];
+                    ui.checkbox(
+                        &mut tab.abs_y,
+                        RichText::new("输出 Y 取绝对值").size(13.0).color(TEXT),
+                    );
+                    ui.label(
+                        RichText::new("勾选后半宽统一为正向坐标，便于先建左舷再镜像")
+                            .size(11.5)
+                            .color(FAINT),
+                    );
+                });
+            }
+        });
+
+        ui.add_space(10.0);
+
+        // 高度分配：两块文本域固定高度、框内滚动，按钮与结果区常驻可见
+        let remain = (ui.available_height() - 8.0).max(240.0);
+        let chrome = 10.0 + 38.0 + 10.0 + 12.0 + 62.0;
+        let space = (remain - chrome).max(250.0);
+        let input_text_h = (space * 0.5 - 58.0).clamp(88.0, (space - 58.0 - 110.0).max(88.0));
+        let result_text_h = (space - input_text_h - 58.0 - 58.0).max(76.0);
+
+        card(ui, (16.0, 13.0), |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.label(RichText::new("原始坐标文本").size(14.5).color(TEXT));
+                    ui.label(
+                        RichText::new("每行一组 X= / Y=，表头、节点号等其他内容自动忽略")
+                            .size(12.0)
+                            .color(MUTED),
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                    let link = ui.add(
+                        egui::Label::new(RichText::new("填充示例").size(12.0).color(ACCENT))
+                            .sense(Sense::click()),
+                    );
+                    if link.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    do_sample = link.clicked();
+                });
+            });
+            ui.add_space(8.0);
+            let tab = &mut self.lines.tabs[mode];
+            text_area(
+                ui,
+                &mut tab.raw,
+                input_text_h,
+                false,
+                "在此粘贴 PATRAN 端点坐标，每行一组 X= / Y=\n其他内容（表头、节点号、说明）会自动忽略",
+                "raw",
+            );
+        });
+
+        ui.add_space(10.0);
+
+        ui.horizontal(|ui| {
+            if primary_button(ui, "开始转换").clicked() {
+                do_convert = true;
+            }
+            if secondary_button(ui, "复制结果").clicked() {
+                do_copy = true;
+            }
+            if secondary_button(ui, "一键清空").clicked() {
+                do_clear = true;
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(
+                    RichText::new("Ctrl+Enter 转换　　Ctrl+D 复制")
+                        .size(11.5)
+                        .color(FAINT),
+                );
+            });
+        });
+
+        ui.add_space(10.0);
+
+        card(ui, (16.0, 13.0), |ui| {
+            let count = self.lines.tabs[mode].count;
+            card_header(
+                ui,
+                "转换结果",
+                None,
+                Some(
+                    RichText::new(format!("共 {} 个点", count))
+                        .size(12.0)
+                        .color(MUTED)
+                        .into(),
+                ),
+            );
+            ui.add_space(8.0);
+            let tab = &mut self.lines.tabs[mode];
+            text_area(
+                ui,
+                &mut tab.result,
+                result_text_h,
+                true,
+                "转换结果将显示在这里",
+                "result",
+            );
+        });
+
+        if do_sample {
+            let sample = line_sample(mode);
+            let tab = &mut self.lines.tabs[mode];
+            if !tab.raw.is_empty() {
+                tab.raw.push('\n');
+            }
+            tab.raw.push_str(sample);
+            status = Some((
+                "已填入示例数据，可直接点击“开始转换”试用".to_string(),
+                Tone::Ok,
+            ));
+        }
+
+        if do_clear {
+            self.lines.tabs[mode] = LineTab::new(mode);
+            status = Some(("已清空当前页".to_string(), Tone::Neutral));
+        }
+
+        if do_copy {
+            let text = self.lines.tabs[mode].result.clone();
+            if text.trim().is_empty() {
+                dialog = Some(("提示".to_string(), "没有可复制的结果".to_string()));
+            } else {
+                let count = self.lines.tabs[mode].count;
+                ctx.output_mut(|o| o.copied_text = text);
+                status = Some((format!("结果已复制到剪贴板，共 {} 个点", count), Tone::Ok));
+            }
+        }
+
+        if do_convert {
+            let tab = &self.lines.tabs[mode];
+            let mut nums = [0.0f64; 3];
+            let mut int_v = 0i64;
+            let mut texts: [String; 3] = Default::default();
+            let mut invalid = false;
+
+            for (i, def) in defs.iter().enumerate() {
+                let raw = tab.fields[i].trim().to_string();
+                match def.kind {
+                    FieldKind::Float => match logic::parse_f64(&raw) {
+                        Some(v) => nums[i] = v,
+                        None => {
+                            dialog = Some(("错误".to_string(), "请输入有效的数字".to_string()));
+                            invalid = true;
+                        }
+                    },
+                    FieldKind::Int => match logic::parse_int(&raw) {
+                        Some(v) => int_v = v,
+                        None => {
+                            dialog = Some(("错误".to_string(), "请输入有效的数字".to_string()));
+                            invalid = true;
+                        }
+                    },
+                    FieldKind::Text => {
+                        if raw.is_empty() {
+                            let msg = if mode == 0 { "请输入自定义 Z 值" } else { "请输入自定义 Y 值" };
+                            dialog = Some(("错误".to_string(), msg.to_string()));
+                            invalid = true;
+                        } else {
+                            texts[i] = raw;
+                        }
+                    }
+                }
+            }
+
+            if !invalid && tab.raw.trim().is_empty() {
+                dialog = Some(("提示".to_string(), "请先粘贴原始坐标文本".to_string()));
+                invalid = true;
+            }
+
+            if !invalid {
+                let abs_y = tab.abs_y;
+                let result = match mode {
+                    0 => logic::convert_waterline(&tab.raw, nums[0], nums[1], &texts[2]),
+                    1 => logic::convert_cross(&tab.raw, int_v, nums[1], nums[2], abs_y),
+                    _ => logic::convert_longitudinal(&tab.raw, nums[0], nums[2], &texts[1]),
+                };
+                match result {
+                    Ok(conv) => {
+                        let count = conv.lines.len();
+                        let skipped = conv.skipped;
+                        let tab = &mut self.lines.tabs[mode];
+                        tab.result = conv.lines.join(" ");
+                        tab.count = count;
+                        let mut msg = if skipped > 0 {
+                            format!("转换完成，共 {} 个点（已忽略 {} 行非坐标内容）", count, skipped)
+                        } else {
+                            format!("转换完成，共 {} 个点", count)
+                        };
+                        if mode == 1 && abs_y {
+                            msg.push_str("，Y 已取绝对值");
+                        }
+                        status = Some((msg, Tone::Ok));
+                    }
+                    Err(_) => {
+                        let tab = &mut self.lines.tabs[mode];
+                        tab.result.clear();
+                        tab.count = 0;
+                        dialog = Some((
+                            "未找到坐标".to_string(),
+                            "文本里没有同时包含 X= 与 Y= 的行，请检查粘贴内容，或点“填充示例”查看格式"
+                                .to_string(),
+                        ));
+                    }
+                }
+            }
+        }
+
+        if let Some((text, tone)) = status {
+            self.set_status(text, tone);
+        }
+        if let Some((title, message)) = dialog {
+            self.error(&title, message);
+        }
+    }
+
+    fn dialog(&mut self, ctx: &egui::Context) {
+        let Some((title, message)) = self.dialog.clone() else {
+            return;
+        };
+        let screen = ctx.screen_rect();
+        ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("dim"),
+        ))
+        .rect_filled(screen, 0.0, Color32::from_black_alpha(40));
+
+        let mut close = false;
+        egui::Window::new("dialog")
+            .order(egui::Order::Tooltip)
+            .title_bar(false)
+            .resizable(false)
+            .collapsible(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .frame(
+                egui::Frame::none()
+                    .fill(CARD)
+                    .stroke(Stroke::new(1.0_f32, BORDER))
+                    .rounding(Rounding::same(12.0))
+                    .inner_margin(Margin::symmetric(22.0, 18.0))
+                    .shadow(egui::epaint::Shadow {
+                        offset: vec2(0.0, 6.0),
+                        blur: 18.0,
+                        spread: 0.0,
+                        color: Color32::from_black_alpha(30),
+                    }),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(300.0);
+                ui.label(RichText::new(&title).size(15.0).color(TEXT));
+                ui.add_space(8.0);
+                ui.label(RichText::new(&message).size(13.5).color(TEXT));
+                ui.add_space(16.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                        if primary_button(ui, "确定").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            });
+
+        if close
+            || ctx.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Escape))
+        {
+            self.dialog = None;
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let mut jump: Option<usize> = None;
+        ctx.input_mut(|i| {
+            if i.consume_key(egui::Modifiers::CTRL, egui::Key::Num1) {
+                jump = Some(0);
+            }
+            if i.consume_key(egui::Modifiers::CTRL, egui::Key::Num2) {
+                jump = Some(1);
+            }
+            if i.consume_key(egui::Modifiers::CTRL, egui::Key::Num3) {
+                jump = Some(2);
+            }
+            if i.consume_key(egui::Modifiers::CTRL, egui::Key::Num4) {
+                jump = Some(3);
+            }
+            if i.consume_key(egui::Modifiers::CTRL, egui::Key::Num5) {
+                jump = Some(4);
+            }
+            if i.consume_key(egui::Modifiers::CTRL, egui::Key::Enter) {
+                self.lines.pending_convert = true;
+            }
+            if i.consume_key(egui::Modifiers::CTRL, egui::Key::D) {
+                self.lines.pending_copy = true;
+            }
+        });
+        if let Some(p) = jump {
+            if p != self.page {
+                self.page = p;
+                self.set_status("就绪", Tone::Ok);
+            }
+        }
+
+        self.sidebar(ctx);
+        self.status_bar(ctx);
+        egui::SidePanel::left("nav_sep")
+            .exact_width(1.0)
+            .resizable(false)
+            .frame(egui::Frame::none().fill(BORDER))
+            .show(ctx, |_| {});
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(BG).inner_margin(Margin {
+                left: 16.0,
+                right: 14.0,
+                top: 14.0,
+                bottom: 10.0,
+            }))
+            .show(ctx, |ui| {
+                self.page_header(ui);
+                ui.add_space(14.0);
+
+                let page = self.page;
+                ui.scope(|ui| {
+                    let st = ui.style_mut();
+                    st.spacing.scroll.floating = false;
+                    st.spacing.scroll.foreground_color = false;
+                    st.spacing.scroll.bar_width = 9.0;
+                    st.spacing.scroll.bar_inner_margin = 3.0;
+                    st.spacing.scroll.bar_outer_margin = 2.0;
+                    st.visuals.widgets.inactive.bg_fill = SCROLL_HANDLE;
+                    st.visuals.widgets.hovered.bg_fill = SCROLL_HANDLE_HOVER;
+                    st.visuals.widgets.active.bg_fill = SCROLL_HANDLE_HOVER;
+
+                    egui::ScrollArea::vertical()
+                        .id_salt("page_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| match page {
+                            0 => self.page_lines(ui, ctx),
+                            1 => self.page_bulb(ui),
+                            2 => self.page_plate(ui),
+                            3 => self.page_force(ui),
+                            _ => self.page_bolts(ui),
+                        });
+                });
+            });
+
+        self.dialog(ctx);
+    }
+}
+
+// ==================== 字体与样式 ====================
+fn install_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        "cjk".to_owned(),
+        egui::FontData::from_static(CJK_FONT).into(),
+    );
+    if let Some(list) = fonts.families.get_mut(&FontFamily::Proportional) {
+        list.insert(0, "cjk".to_owned());
+    }
+    if let Some(list) = fonts.families.get_mut(&FontFamily::Monospace) {
+        list.push("cjk".to_owned());
+    }
+    ctx.set_fonts(fonts);
+}
+
+fn install_style(ctx: &egui::Context) {
+    let mut style = (*ctx.style()).clone();
+    style.spacing.scroll.floating = false;
+
+    style.text_styles = [
+        (TextStyle::Heading, FontId::new(19.0, FontFamily::Proportional)),
+        (TextStyle::Body, FontId::new(14.0, FontFamily::Proportional)),
+        (TextStyle::Button, FontId::new(14.0, FontFamily::Proportional)),
+        (TextStyle::Small, FontId::new(12.0, FontFamily::Proportional)),
+        (TextStyle::Monospace, FontId::new(13.5, FontFamily::Monospace)),
+    ]
+    .into();
+
+    let mut v = egui::Visuals::light();
+    v.panel_fill = BG;
+    v.window_fill = CARD;
+    v.extreme_bg_color = FIELD_BG;
+    v.override_text_color = Some(TEXT);
+    v.selection.bg_fill = ACCENT_LIGHT;
+    v.selection.stroke = Stroke::new(1.0_f32, ACCENT);
+    v.widgets.noninteractive.bg_fill = CARD;
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER);
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT);
+    v.widgets.inactive.bg_fill = FIELD_BG;
+    v.widgets.inactive.weak_bg_fill = CARD;
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, FIELD_BORDER);
+    v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT);
+    v.widgets.hovered.bg_fill = ACCENT_LIGHT;
+    v.widgets.hovered.weak_bg_fill = ACCENT_LIGHT;
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, FIELD_BORDER_HOVER);
+    v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, TEXT);
+    v.widgets.active.bg_fill = ACCENT_LIGHT;
+    v.widgets.active.weak_bg_fill = ACCENT_LIGHT;
+    v.widgets.active.bg_stroke = Stroke::new(1.5_f32, ACCENT);
+    v.widgets.active.fg_stroke = Stroke::new(1.0_f32, TEXT);
+    v.widgets.open.bg_stroke = Stroke::new(1.0_f32, ACCENT);
+    v.window_rounding = Rounding::same(12.0);
+    style.visuals = v;
+
+    style.spacing.item_spacing = Vec2::new(10.0, 8.0);
+    style.spacing.button_padding = Vec2::new(14.0, 6.0);
+    ctx.set_style(style);
+}
+
+// ==================== 通用控件 ====================
+/// 螺栓规格：(公称直径 de, 螺距 p, 螺纹处有效直径, 有效面积 Ae)
+pub const BOLTS: [(f64, f64, f64, u32); 28] = [
+    (10.0, 1.5, 8.59, 58),
+    (12.0, 1.8, 10.36, 84),
+    (14.0, 2.0, 12.12, 115),
+    (16.0, 2.0, 14.12, 157),
+    (18.0, 2.5, 15.65, 192),
+    (20.0, 2.5, 17.65, 245),
+    (22.0, 2.5, 19.65, 303),
+    (24.0, 3.0, 21.19, 352),
+    (27.0, 3.0, 24.19, 459),
+    (30.0, 3.5, 26.72, 560),
+    (33.0, 3.5, 29.72, 693),
+    (36.0, 4.0, 32.25, 816),
+    (39.0, 4.0, 35.25, 975),
+    (42.0, 4.5, 37.78, 1120),
+    (45.0, 4.5, 40.78, 1305),
+    (48.0, 5.0, 43.31, 1472),
+    (52.0, 5.0, 47.31, 1757),
+    (56.0, 5.5, 50.84, 2029),
+    (60.0, 5.5, 54.84, 2361),
+    (64.0, 6.0, 58.37, 2675),
+    (68.0, 6.0, 62.37, 3054),
+    (72.0, 6.0, 66.37, 3458),
+    (76.0, 6.0, 70.37, 3887),
+    (80.0, 6.0, 74.37, 4342),
+    (85.0, 6.0, 79.37, 4945),
+    (90.0, 6.0, 84.37, 5588),
+    (95.0, 6.0, 89.37, 6270),
+    (100.0, 6.0, 94.37, 6991),
+];
+
+/// 单选胶囊：带圆点的互斥选项
+fn radio_chip(ui: &mut egui::Ui, label: &str, selected: bool) -> Response {
+    let font = FontId::new(13.0, FontFamily::Proportional);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font.clone(), TEXT);
+    let w = galley.size().x + 46.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 32.0), Sense::click());
+    let hovered = resp.hovered();
+
+    let (fill, stroke, fg) = if selected {
+        (ACCENT_LIGHT, Stroke::new(1.2_f32, ACCENT), ACCENT)
+    } else if hovered {
+        (HOVER, Stroke::new(1.0_f32, ACCENT), MUTED)
+    } else {
+        (CARD, Stroke::new(1.0_f32, BORDER), MUTED)
+    };
+
+    let p = ui.painter();
+    p.rect(rect, Rounding::same(16.0), fill, stroke);
+    let c = pos2(rect.left() + 17.0, rect.center().y);
+    if selected {
+        p.circle_filled(c, 5.0, ACCENT);
+        p.circle_filled(c, 2.0, Color32::WHITE);
+    } else {
+        p.circle_stroke(c, 5.0, Stroke::new(1.0_f32, BORDER));
+    }
+    p.text(
+        pos2(rect.left() + 30.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        font,
+        fg,
+    );
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+fn corrosion_rule_short(mode: logic::CorrosionMode) -> &'static str {
+    match mode {
+        logic::CorrosionMode::None => "不扣除，净板厚即原始板厚",
+        logic::CorrosionMode::Mooring => "t ≤ 10 → t_c 1.5；t > 10 → 0.1t + 0.5（≤ 3.2）",
+        logic::CorrosionMode::Berthing => "直接扣除 2 mm",
+    }
+}
+
+
+/// 螺栓规格表（数据行自绘，表头浅底）
+fn bolt_table(ui: &mut egui::Ui, start: usize, end: usize) {
+    let rows = &BOLTS[start..end];
+    let w = ui.available_width();
+    let cols = [w * 0.22, w * 0.22, w * 0.28, w * 0.28];
+    let hdr_h = 30.0;
+    let row_h = 24.0;
+    let (rect, _) = ui.allocate_exact_size(
+        Vec2::new(w, hdr_h + row_h * rows.len() as f32),
+        Sense::hover(),
+    );
+
+    let p = ui.painter();
+    p.rect_filled(
+        Rect::from_min_size(rect.min, Vec2::new(w, hdr_h)),
+        Rounding::same(6.0),
+        FIELD_BG,
+    );
+
+    let mut xs = [0.0_f32; 4];
+    let mut acc = rect.left();
+    for i in 0..4 {
+        xs[i] = acc + cols[i] * 0.5;
+        acc += cols[i];
+    }
+
+    let hfont = FontId::new(11.5, FontFamily::Proportional);
+    let heads = ["螺栓直径", "螺距 p", "有效直径 de", "有效面积 Ae"];
+    for i in 0..4 {
+        p.text(
+            pos2(xs[i], rect.top() + hdr_h * 0.5),
+            Align2::CENTER_CENTER,
+            heads[i],
+            hfont.clone(),
+            MUTED,
+        );
+    }
+
+    let font = FontId::new(12.5, FontFamily::Monospace);
+    let line_color = Color32::from_rgb(0xE8, 0xED, 0xF6);
+    for (r, b) in rows.iter().enumerate() {
+        let y = rect.top() + hdr_h + row_h * r as f32;
+        if r > 0 {
+            p.line_segment(
+                [pos2(rect.left() + 4.0, y), pos2(rect.right() - 4.0, y)],
+                Stroke::new(1.0_f32, line_color),
+            );
+        }
+        let cy = y + row_h * 0.5;
+        p.text(
+            pos2(xs[0], cy),
+            Align2::CENTER_CENTER,
+            format!("{}", b.0 as i32),
+            font.clone(),
+            TEXT,
+        );
+        p.text(
+            pos2(xs[1], cy),
+            Align2::CENTER_CENTER,
+            format!("{:.1}", b.1),
+            font.clone(),
+            MUTED,
+        );
+        p.text(
+            pos2(xs[2], cy),
+            Align2::CENTER_CENTER,
+            format!("{:.2}", b.2),
+            font.clone(),
+            TEXT,
+        );
+        p.text(
+            pos2(xs[3], cy),
+            Align2::CENTER_CENTER,
+            format!("{}", b.3),
+            font.clone(),
+            TEXT,
+        );
+    }
+}
+
+fn card(ui: &mut egui::Ui, pad: (f32, f32), add: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::none()
+        .fill(CARD)
+        .stroke(Stroke::new(1.0_f32, BORDER))
+        .rounding(Rounding::same(10.0))
+        .inner_margin(Margin::symmetric(pad.0, pad.1))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui);
+        });
+}
+
+fn card_header(
+    ui: &mut egui::Ui,
+    title: &str,
+    hint: Option<&str>,
+    right: Option<egui::WidgetText>,
+) -> Response {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        ui.label(RichText::new(title).size(14.5).color(TEXT));
+        if let Some(hint) = hint {
+            ui.label(RichText::new(hint).size(12.0).color(MUTED));
+        }
+        if let Some(right) = right {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(right);
+            });
+        }
+    })
+    .response
+}
+
+fn tab_button(ui: &mut egui::Ui, text: &str, selected: bool) -> Response {
+    let font = FontId::new(14.0, FontFamily::Proportional);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), font.clone(), TEXT);
+    let size = Vec2::new(galley.size().x + 44.0, 36.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+
+    let (fill, stroke, color) = if selected {
+        (CARD, Stroke::new(1.0_f32, BORDER), ACCENT)
+    } else if response.hovered() {
+        (HOVER, Stroke::NONE, TEXT)
+    } else {
+        (Color32::TRANSPARENT, Stroke::NONE, MUTED)
+    };
+
+    if fill != Color32::TRANSPARENT {
+        ui.painter().rect(rect, Rounding::same(9.0), fill, stroke);
+    }
+    ui.painter()
+        .text(rect.center(), Align2::CENTER_CENTER, text, font, color);
+    if selected {
+        let y = rect.bottom() - 6.0;
+        ui.painter().line_segment(
+            [
+                pos2(rect.center().x - 10.0, y),
+                pos2(rect.center().x + 10.0, y),
+            ],
+            Stroke::new(2.0_f32, ACCENT),
+        );
+    }
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response
+}
+
+fn chip(ui: &mut egui::Ui, text: &str) -> bool {
+    let galley = ui.painter().layout_no_wrap(
+        text.to_owned(),
+        FontId::new(12.0, FontFamily::Proportional),
+        TEXT,
+    );
+    let size = Vec2::new(galley.size().x + 20.0, 26.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let (fill, stroke, color) = if resp.hovered() {
+        (ACCENT_LIGHT, Stroke::new(1.0_f32, ACCENT), ACCENT)
+    } else {
+        (FIELD_BG, Stroke::new(1.0_f32, FIELD_BORDER), MUTED)
+    };
+    ui.painter().rect(rect, Rounding::same(7.0), fill, stroke);
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        text,
+        FontId::new(12.0, FontFamily::Proportional),
+        color,
+    );
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.clicked()
+}
+
+/// 固定尺寸扁平按钮：自己绘制，避免 Button 在不同布局/平台上被拉伸或高度不一致
+fn flat_button(ui: &mut egui::Ui, text: &str, primary: bool) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(112.0, 38.0), Sense::click());
+    let hovered = resp.hovered();
+    let pressed = resp.is_pointer_button_down_on();
+    let (fill, stroke, fg) = if primary {
+        (
+            if hovered || pressed { ACCENT_DARK } else { ACCENT },
+            Stroke::NONE,
+            Color32::WHITE,
+        )
+    } else if pressed {
+        (ACCENT_LIGHT, Stroke::new(1.0_f32, ACCENT), ACCENT_DARK)
+    } else if hovered {
+        (HOVER, Stroke::new(1.0_f32, ACCENT), ACCENT_DARK)
+    } else {
+        (CARD, Stroke::new(1.0_f32, BORDER), ACCENT)
+    };
+
+    let p = ui.painter();
+    p.rect(rect, Rounding::same(9.0), fill, stroke);
+    p.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        text,
+        FontId::new(14.0, FontFamily::Proportional),
+        fg,
+    );
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+fn primary_button(ui: &mut egui::Ui, text: &str) -> Response {
+    flat_button(ui, text, true)
+}
+
+fn secondary_button(ui: &mut egui::Ui, text: &str) -> Response {
+    flat_button(ui, text, false)
+}
+
+fn labeled_field(ui: &mut egui::Ui, label: &str, value: &mut String) {
+    ui.vertical(|ui| {
+        ui.label(RichText::new(label).size(12.0).color(MUTED));
+        ui.add_space(4.0);
+        let id = ui.make_persistent_id(("field", label));
+        let focused = ui.memory(|m| m.has_focus(id));
+        let stroke = if focused {
+            Stroke::new(1.5_f32, ACCENT)
+        } else {
+            Stroke::new(1.0_f32, FIELD_BORDER)
+        };
+        egui::Frame::none()
+            .fill(FIELD_BG)
+            .stroke(stroke)
+            .rounding(Rounding::same(7.0))
+            .show(ui, |ui| {
+                ui.add_sized(
+                    [ui.available_width(), 32.0],
+                    egui::TextEdit::singleline(value)
+                        .id(id)
+                        .frame(false)
+                        .font(TextStyle::Monospace)
+                        .desired_width(f32::INFINITY)
+                        .margin(Margin::symmetric(9.0, 6.0)),
+                );
+            });
+    });
+}
+
+/// 结果数值块：小标签 + 大号等宽数字 + 单位
+fn metric_box(ui: &mut egui::Ui, label: &str, value: String, unit: &str, color: Color32) {
+    egui::Frame::none()
+        .fill(FIELD_BG)
+        .stroke(Stroke::new(1.0_f32, BORDER))
+        .rounding(Rounding::same(9.0))
+        .inner_margin(Margin::symmetric(12.0, 7.0))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(label).size(11.5).color(MUTED));
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(value)
+                        .size(20.5)
+                        .family(FontFamily::Monospace)
+                        .color(color),
+                );
+                ui.add_space(2.0);
+                ui.label(RichText::new(unit).size(11.5).color(FAINT));
+            });
+        });
+}
+
+fn formula_line(ui: &mut egui::Ui, sym: &str, expr: &str) {
+    ui.horizontal(|ui| {
+        ui.allocate_ui_with_layout(
+            vec2(30.0, 18.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.label(
+                    RichText::new(sym)
+                        .size(12.5)
+                        .family(FontFamily::Monospace)
+                        .color(ACCENT),
+                );
+            },
+        );
+        ui.label(RichText::new("=").size(12.5).color(FAINT));
+        ui.label(
+            RichText::new(expr)
+                .size(12.5)
+                .family(FontFamily::Monospace)
+                .color(TEXT),
+        );
+    });
+}
+
+fn copy_text(ui: &egui::Ui, text: String) {
+    ui.ctx().output_mut(|o| o.copied_text = text);
+}
+
+fn text_area(
+    ui: &mut egui::Ui,
+    text: &mut String,
+    height: f32,
+    read_only: bool,
+    hint: &str,
+    salt: &str,
+) -> Response {
+    let id = ui.make_persistent_id(("text_area", salt));
+    let focused = ui.memory(|m| m.has_focus(id));
+
+    let (fill, stroke) = if read_only {
+        (READONLY_BG, Stroke::new(1.0_f32, BORDER))
+    } else if focused {
+        (FIELD_BG, Stroke::new(1.5_f32, ACCENT))
+    } else {
+        (FIELD_BG, Stroke::new(1.0_f32, FIELD_BORDER))
+    };
+
+    egui::Frame::none()
+        .fill(fill)
+        .stroke(stroke)
+        .rounding(Rounding::same(8.0))
+        .show(ui, |ui| {
+            ui.scope(|ui| {
+                let st = ui.style_mut();
+                st.spacing.scroll.floating = false;
+                st.spacing.scroll.foreground_color = false;
+                st.spacing.scroll.bar_width = 10.0;
+                st.spacing.scroll.bar_inner_margin = 4.0;
+                st.spacing.scroll.bar_outer_margin = 2.0;
+                st.visuals.widgets.inactive.bg_fill = SCROLL_HANDLE;
+                st.visuals.widgets.hovered.bg_fill = SCROLL_HANDLE_HOVER;
+                st.visuals.widgets.active.bg_fill = SCROLL_HANDLE_HOVER;
+
+                egui::ScrollArea::vertical()
+                    .id_salt(("scroll", salt))
+                    .max_height(height)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let mut edit = egui::TextEdit::multiline(text)
+                            .id(id)
+                            .frame(false)
+                            .font(TextStyle::Monospace)
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(2)
+                            .margin(Margin::symmetric(10.0, 8.0))
+                            .hint_text(RichText::new(hint).size(13.0).color(FAINT));
+                        if read_only {
+                            edit = edit.interactive(false);
+                        }
+                        ui.add(edit);
+                    });
+            });
+        });
+    ui.allocate_response(Vec2::ZERO, Sense::hover())
+}
+
+// ==================== 图标（矢量绘制） ====================
+fn stroke_of(size: f32) -> f32 {
+    (size * 0.1).clamp(1.1, 2.2)
+}
+
+fn draw_logo(p: &egui::Painter, rect: Rect) {
+    p.rect_filled(rect, Rounding::same(9.0), ACCENT);
+    let c = rect.center();
+    let w = rect.width();
+    let h = rect.height();
+    let sw = (w * 0.075).clamp(1.0, 1.8);
+    let white = Color32::WHITE;
+    let top = rect.top() + h * 0.32;
+    let bot = rect.bottom() - h * 0.22;
+    let left = rect.left() + w * 0.17;
+    let right = rect.right() - w * 0.17;
+    p.line_segment(
+        [pos2(left, top), pos2(left, bot - h * 0.12)],
+        Stroke::new(sw, white),
+    );
+    p.line_segment(
+        [pos2(right, top), pos2(right, bot - h * 0.12)],
+        Stroke::new(sw, white),
+    );
+    p.line_segment(
+        [pos2(left, bot - h * 0.12), pos2(c.x - w * 0.08, bot)],
+        Stroke::new(sw, white),
+    );
+    p.line_segment(
+        [pos2(right, bot - h * 0.12), pos2(c.x + w * 0.08, bot)],
+        Stroke::new(sw, white),
+    );
+    p.line_segment(
+        [pos2(c.x - w * 0.08, bot), pos2(c.x + w * 0.08, bot)],
+        Stroke::new(sw, white),
+    );
+    p.line_segment(
+        [pos2(left, top), pos2(right, top)],
+        Stroke::new(sw * 0.85, white),
+    );
+    dashed(
+        p,
+        pos2(c.x, top),
+        pos2(c.x, bot),
+        Stroke::new(sw * 0.7, Color32::from_white_alpha(150)),
+    );
+}
+
+fn draw_icon(p: &egui::Painter, rect: Rect, kind: Icon, color: Color32) {
+    let s = rect.width();
+    let sw = stroke_of(s);
+    match kind {
+        Icon::Force => {
+            let o = pos2(rect.left() + s * 0.16, rect.bottom() - s * 0.16);
+            let tip = pos2(rect.right() - s * 0.14, rect.top() + s * 0.2);
+            let faint = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 110);
+            dashed(p, tip, pos2(tip.x, o.y), Stroke::new(sw * 0.7, faint));
+            dashed(p, tip, pos2(o.x, tip.y), Stroke::new(sw * 0.7, faint));
+            p.line_segment([o, pos2(tip.x, o.y)], Stroke::new(sw * 0.9, color));
+            p.line_segment([o, pos2(o.x, tip.y)], Stroke::new(sw * 0.9, color));
+            p.line_segment([o, tip], Stroke::new(sw * 1.15, color));
+            arrow_head(p, o, tip, s * 0.22, color);
+        }
+        Icon::Plate => {
+            let y1 = rect.top() + s * 0.28;
+            let y2 = rect.bottom() - s * 0.28;
+            p.line_segment(
+                [
+                    pos2(rect.left() + s * 0.12, y1),
+                    pos2(rect.right() - s * 0.12, y1),
+                ],
+                Stroke::new(sw * 1.6, color),
+            );
+            p.line_segment(
+                [
+                    pos2(rect.left() + s * 0.12, y2),
+                    pos2(rect.right() - s * 0.12, y2),
+                ],
+                Stroke::new(sw * 1.6, color),
+            );
+            let x = rect.center().x;
+            p.line_segment(
+                [pos2(x, y1 + s * 0.06), pos2(x, y2 - s * 0.06)],
+                Stroke::new(sw * 0.8, color),
+            );
+            arrow_head(p, pos2(x, y2), pos2(x, y1 + s * 0.02), s * 0.16, color);
+            arrow_head(p, pos2(x, y1), pos2(x, y2 - s * 0.02), s * 0.16, color);
+        }
+        Icon::Bulb => {
+            let head_h = s * 0.24;
+            let x = rect.left() + s * 0.32;
+            let top = rect.top() + s * 0.16;
+            let bottom = rect.bottom() - s * 0.16;
+            p.line_segment(
+                [pos2(x, bottom), pos2(x, top + head_h * 0.7)],
+                Stroke::new(sw * 1.7, color),
+            );
+            let head = Rect::from_min_size(pos2(x - s * 0.03, top), vec2(s * 0.36, head_h));
+            p.rect(
+                head,
+                Rounding::same(head_h * 0.5),
+                Color32::TRANSPARENT,
+                Stroke::new(sw * 1.5, color),
+            );
+            p.line_segment(
+                [
+                    pos2(rect.left() + s * 0.1, bottom),
+                    pos2(rect.right() - s * 0.1, bottom),
+                ],
+                Stroke::new(sw * 1.2, color),
+            );
+        }
+        Icon::Bolt => {
+            let c = rect.center();
+            let r = s * 0.36;
+            let mut hex = Vec::new();
+            for i in 0..6 {
+                let a = std::f32::consts::PI / 6.0 + i as f32 * std::f32::consts::PI / 3.0;
+                hex.push(pos2(c.x + r * a.cos(), c.y + r * a.sin()));
+            }
+            p.add(Shape::closed_line(hex, Stroke::new(sw * 1.15, color)));
+            p.circle_stroke(c, s * 0.16, Stroke::new(sw * 1.1, color));
+            p.circle_filled(c, s * 0.05, color);
+        }
+        Icon::Lines => {
+            let pts = [
+                pos2(rect.left() + s * 0.14, rect.bottom() - s * 0.22),
+                pos2(rect.left() + s * 0.4, rect.top() + s * 0.42),
+                pos2(rect.left() + s * 0.62, rect.top() + s * 0.55),
+                pos2(rect.right() - s * 0.14, rect.top() + s * 0.16),
+            ];
+            for w in pts.windows(2) {
+                p.line_segment([w[0], w[1]], Stroke::new(sw * 1.2, color));
+            }
+            for pt in pts {
+                p.circle_filled(pt, s * 0.07, color);
+            }
+        }
+    }
+}
+
+fn dashed(p: &egui::Painter, a: Pos2, b: Pos2, stroke: Stroke) {
+    let d = b - a;
+    let len = d.length();
+    if len < 1.0 {
+        return;
+    }
+    let dir = d / len;
+    let dash = 4.0;
+    let gap = 3.5;
+    let mut t = 0.0;
+    while t < len {
+        let e = (t + dash).min(len);
+        p.line_segment([a + dir * t, a + dir * e], stroke);
+        t = e + gap;
+    }
+}
+
+fn arrow_head(p: &egui::Painter, from: Pos2, tip: Pos2, size: f32, color: Color32) {
+    let d = tip - from;
+    let len = d.length();
+    if len < 1.0 {
+        return;
+    }
+    let dir = d / len;
+    let normal = vec2(-dir.y, dir.x);
+    let base = tip - dir * size;
+    p.add(Shape::convex_polygon(
+        vec![tip, base + normal * size * 0.45, base - normal * size * 0.45],
+        color,
+        Stroke::NONE,
+    ));
+}
+
+// ==================== 示意图 ====================
+fn draw_force_diagram(ui: &mut egui::Ui, force: f64, angle: f64, valid: bool) {
+    let (resp, p) = ui.allocate_painter(
+        vec2(ui.available_width().max(220.0), 232.0),
+        Sense::hover(),
+    );
+    let rect = resp.rect;
+    p.rect_filled(rect, Rounding::same(9.0), FIELD_BG);
+
+    let origin = pos2(rect.left() + 66.0, rect.top() + 60.0);
+    p.line_segment(
+        [
+            pos2(rect.left() + 12.0, origin.y),
+            pos2(rect.right() - 12.0, origin.y),
+        ],
+        Stroke::new(1.0_f32, BORDER),
+    );
+    p.line_segment(
+        [
+            pos2(origin.x, rect.top() + 12.0),
+            pos2(origin.x, rect.bottom() - 12.0),
+        ],
+        Stroke::new(1.0_f32, BORDER),
+    );
+
+    if !valid || force <= 0.0 {
+        p.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            "输入合力与角度后显示矢量图",
+            FontId::new(12.5, FontFamily::Proportional),
+            FAINT,
+        );
+        return;
+    }
+
+    let (fx, fy) = logic::force_components(force, angle);
+    let max_w = (rect.width() - 140.0).max(40.0) as f64;
+    let max_h = (rect.height() - 96.0).max(40.0) as f64;
+    let mut scale = 600.0_f64;
+    if fx.abs() > 1e-9 {
+        scale = scale.min(max_w / fx.abs());
+    }
+    if fy.abs() > 1e-9 {
+        scale = scale.min(max_h / fy.abs());
+    }
+    let scale = scale * 0.94;
+    let tip = pos2(origin.x + (fx * scale) as f32, origin.y + (fy * scale) as f32);
+    let x_end = pos2(tip.x, origin.y);
+    let y_end = pos2(origin.x, tip.y);
+
+    dashed(&p, tip, x_end, Stroke::new(1.0_f32, FIELD_BORDER_HOVER));
+    dashed(&p, tip, y_end, Stroke::new(1.0_f32, FIELD_BORDER_HOVER));
+
+    p.line_segment([origin, x_end], Stroke::new(2.0_f32, ACCENT));
+    if (x_end - origin).length() > 6.0 {
+        arrow_head(&p, origin, x_end, 9.0, ACCENT);
+    }
+    p.line_segment([origin, y_end], Stroke::new(2.0_f32, TEAL));
+    if (y_end - origin).length() > 6.0 {
+        arrow_head(&p, origin, y_end, 9.0, TEAL);
+    }
+
+    p.line_segment([origin, tip], Stroke::new(2.4_f32, ACCENT_DARK));
+    arrow_head(&p, origin, tip, 11.0, ACCENT_DARK);
+
+    let rad = angle.to_radians();
+    let r = 38.0;
+    let steps = 24;
+    let arc: Vec<Pos2> = (0..=steps)
+        .map(|i| {
+            let a = rad * (i as f64 / steps as f64);
+            pos2(
+                origin.x + (r as f64 * a.cos()) as f32,
+                origin.y + (r as f64 * a.sin()) as f32,
+            )
+        })
+        .collect();
+    p.add(Shape::line(arc, Stroke::new(1.2_f32, FAINT)));
+    p.text(
+        pos2(origin.x + r * 1.55, origin.y - 7.0),
+        Align2::CENTER_BOTTOM,
+        format!("θ = {}°", logic::fmt2(angle)),
+        FontId::new(11.5, FontFamily::Proportional),
+        MUTED,
+    );
+
+    if fx.abs() > 1e-9 {
+        p.text(
+            pos2((origin.x + x_end.x) / 2.0, origin.y + 9.0),
+            Align2::CENTER_TOP,
+            format!("Fx {}", logic::fmt2(fx)),
+            FontId::new(11.5, FontFamily::Proportional),
+            ACCENT,
+        );
+    }
+    if fy.abs() > 1e-9 {
+        p.text(
+            pos2(origin.x - 10.0, (origin.y + y_end.y) / 2.0),
+            Align2::RIGHT_CENTER,
+            format!("Fy {}", logic::fmt2(fy)),
+            FontId::new(11.5, FontFamily::Proportional),
+            TEAL,
+        );
+    }
+    p.text(
+        pos2(tip.x + 9.0, tip.y - 4.0),
+        Align2::LEFT_BOTTOM,
+        format!("F {}", logic::fmt2(force)),
+        FontId::new(11.5, FontFamily::Proportional),
+        ACCENT_DARK,
+    );
+}
+
+fn draw_bulb_diagram(ui: &mut egui::Ui, res: Option<logic::BulbResult>) {
+    let (resp, p) = ui.allocate_painter(
+        vec2(ui.available_width().max(320.0), 104.0),
+        Sense::hover(),
+    );
+    let rect = resp.rect;
+    p.rect_filled(rect, Rounding::same(9.0), FIELD_BG);
+
+    let Some(r) = res else {
+        p.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            "输入规格后显示截面示意",
+            FontId::new(12.5, FontFamily::Proportional),
+            FAINT,
+        );
+        return;
+    };
+    if r.h_prime <= 0.0 {
+        return;
+    }
+
+    let shape_top = rect.top() + 20.0;
+    let base = rect.bottom() - 26.0;
+    let k = (((base - shape_top) / r.h_prime as f32).min(1.2)).max(0.1);
+    let sw = 1.2_f32;
+    let font = FontId::new(11.0, FontFamily::Proportional);
+
+    p.line_segment(
+        [
+            pos2(rect.left() + 16.0, base),
+            pos2(rect.right() - 16.0, base),
+        ],
+        Stroke::new(1.0_f32, BORDER),
+    );
+
+    // ---------- 左：球扁钢 ----------
+    let bulb_x = rect.left() + 16.0 + rect.width() * 0.26;
+    let web_w = (r.tw as f32 * k).max(4.0);
+    let head_w = (r.bf as f32 * k).max(web_w + 12.0);
+    let head_h = (r.tf as f32 * k).max(8.0);
+    let top = base - r.h_prime as f32 * k;
+
+    let web = Rect::from_min_size(pos2(bulb_x, top), vec2(web_w, base - top));
+    p.rect_filled(web, Rounding::ZERO, ACCENT_LIGHT);
+    p.rect(
+        web,
+        Rounding::ZERO,
+        Color32::TRANSPARENT,
+        Stroke::new(sw, ACCENT),
+    );
+    let head = Rect::from_min_size(pos2(bulb_x, top), vec2(head_w, head_h));
+    p.rect_filled(head, Rounding::same(head_h * 0.5), Color32::from_rgb(0xDD, 0xE7, 0xFF));
+    p.rect(
+        head,
+        Rounding::same(head_h * 0.5),
+        Color32::TRANSPARENT,
+        Stroke::new(sw, ACCENT),
+    );
+
+    dim_v(
+        &p,
+        bulb_x + head_w + 26.0,
+        top,
+        base,
+        &format!("h'w {}", logic::fmt2(r.h_prime)),
+        MUTED,
+    );
+    // t'w 底部
+    p.line_segment(
+        [
+            pos2(bulb_x - 4.0, base + 9.0),
+            pos2(bulb_x + web_w + 4.0, base + 9.0),
+        ],
+        Stroke::new(1.0_f32, MUTED),
+    );
+    p.text(
+        pos2(bulb_x + web_w * 0.5, base + 11.0),
+        Align2::CENTER_TOP,
+        format!("t'w {}", logic::fmt2(r.t_prime)),
+        font.clone(),
+        MUTED,
+    );
+
+    // ---------- 右：等效角钢 ----------
+    let ax = rect.left() + rect.width() * 0.58;
+    let web_h = r.hw as f32 * k;
+    let fl_w = (r.bf as f32 * k).max(web_w + 12.0);
+    let fl_h = (r.tf as f32 * k).max(8.0);
+    let a_top = base - web_h - fl_h;
+
+    let aweb = Rect::from_min_size(pos2(ax, base - web_h), vec2(web_w, web_h));
+    let afl = Rect::from_min_size(pos2(ax, a_top), vec2(fl_w, fl_h));
+    p.rect_filled(aweb, Rounding::ZERO, Color32::from_rgb(0xE3, 0xF7, 0xF3));
+    p.rect_filled(afl, Rounding::ZERO, Color32::from_rgb(0xE3, 0xF7, 0xF3));
+    p.rect(
+        aweb,
+        Rounding::ZERO,
+        Color32::TRANSPARENT,
+        Stroke::new(sw, TEAL),
+    );
+    p.rect(
+        afl,
+        Rounding::ZERO,
+        Color32::TRANSPARENT,
+        Stroke::new(sw, TEAL),
+    );
+
+    // bf：翼板上方，标注引到左侧
+    p.line_segment(
+        [
+            pos2(ax - 4.0, a_top - 9.0),
+            pos2(ax + fl_w + 4.0, a_top - 9.0),
+        ],
+        Stroke::new(1.0_f32, TEAL),
+    );
+    p.text(
+        pos2(ax - 10.0, a_top - 9.0),
+        Align2::RIGHT_CENTER,
+        format!("bf {}", logic::fmt2(r.bf)),
+        font.clone(),
+        TEAL,
+    );
+    dim_v(
+        &p,
+        ax + fl_w + 18.0,
+        a_top,
+        a_top + fl_h,
+        &format!("tf {}", logic::fmt2(r.tf)),
+        TEAL,
+    );
+    dim_v(
+        &p,
+        ax + fl_w + 18.0,
+        a_top + fl_h,
+        base,
+        &format!("hw {}", logic::fmt2(r.hw)),
+        TEAL,
+    );
+    p.line_segment(
+        [
+            pos2(ax - 4.0, base + 9.0),
+            pos2(ax + web_w + 4.0, base + 9.0),
+        ],
+        Stroke::new(1.0_f32, TEAL),
+    );
+    p.text(
+        pos2(ax + web_w * 0.5, base + 11.0),
+        Align2::CENTER_TOP,
+        format!("tw {}", logic::fmt2(r.tw)),
+        font,
+        TEAL,
+    );
+}
+
+fn dim_v(p: &egui::Painter, x: f32, y1: f32, y2: f32, label: &str, color: Color32) {
+    p.line_segment(
+        [pos2(x, y1), pos2(x, y2)],
+        Stroke::new(1.0_f32, color),
+    );
+    p.line_segment(
+        [pos2(x - 4.0, y1), pos2(x + 4.0, y1)],
+        Stroke::new(1.0_f32, color),
+    );
+    p.line_segment(
+        [pos2(x - 4.0, y2), pos2(x + 4.0, y2)],
+        Stroke::new(1.0_f32, color),
+    );
+    p.text(
+        pos2(x + 6.0, (y1 + y2) * 0.5),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::new(11.0, FontFamily::Proportional),
+        color,
+    );
+}
+
+fn load_icon() -> egui::IconData {
+    egui::IconData {
+        rgba: APP_ICON_RGBA.to_vec(),
+        width: APP_ICON_SIZE,
+        height: APP_ICON_SIZE,
+    }
+}
+
+#[cfg(windows)]
+fn native_msgbox(title: &str, text: &str) {
+    #[link(name = "user32")]
+    extern "system" {
+        fn MessageBoxW(
+            hwnd: *mut core::ffi::c_void,
+            text: *const u16,
+            caption: *const u16,
+            utype: u32,
+        ) -> i32;
+    }
+    let mut cap: Vec<u16> = title.encode_utf16().collect();
+    cap.push(0);
+    let mut body: Vec<u16> = text.encode_utf16().collect();
+    body.push(0);
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            body.as_ptr(),
+            cap.as_ptr(),
+            0x0000_0040 | 0x0004_0000,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn native_msgbox(_title: &str, _text: &str) {}
+
+fn diag_targets() -> Vec<std::path::PathBuf> {
+    let mut v = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            v.push(dir.join("ship_fea_toolbox_run.log"));
+        }
+    }
+    v.push(std::env::temp_dir().join("ship_fea_toolbox_run.log"));
+    v
+}
+
+fn diag(msg: &str) {
+    use std::io::Write;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let line = format!("[{}] {}\n", stamp, msg);
+    for path in diag_targets() {
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            let _ = f.write_all(line.as_bytes());
+            let _ = f.flush();
+        }
+    }
+    #[cfg(feature = "console")]
+    eprintln!("{}", line.trim_end());
+}
+
+fn install_diagnostics() {
+    diag("===== 启动 =====");
+    diag(&format!(
+        "exe={:?} arch={} profile={}",
+        std::env::current_exe().ok(),
+        std::env::consts::ARCH,
+        if cfg!(debug_assertions) { "debug" } else { "release" }
+    ));
+    std::panic::set_hook(Box::new(|info| {
+        let msg = format!("PANIC: {}", info);
+        diag(&msg);
+        native_msgbox(
+            "船舶有限元工具箱 · 崩溃",
+            &format!("程序内部崩溃，已捕获：\n\n{msg}\n\n请把这段文字截图反馈。"),
+        );
+    }));
+}
+
+fn main() {
+    install_diagnostics();
+
+    diag("step1: 读取窗口图标");
+    let icon = load_icon();
+    diag("step2: 构造 NativeOptions（glow/OpenGL 后端）");
+    let options = eframe::NativeOptions {
+        renderer: eframe::Renderer::Glow,
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1104.0, 812.0])
+            .with_min_inner_size([1010.0, 720.0])
+            .with_icon(icon)
+            .with_title("船舶有限元工具箱 v1.0"),
+        ..Default::default()
+    };
+
+    diag("step3: run_native 进入事件循环");
+    match eframe::run_native(
+        "船舶有限元工具箱 v1.0",
+        options,
+        Box::new(|cc| {
+            diag("step4: 创建 App（注册字体）");
+            Ok(Box::new(App::new(cc)))
+        }),
+    ) {
+        Ok(()) => diag("exit: 正常关闭"),
+        Err(e) => {
+            diag(&format!("exit: run_native 失败 -> {e}"));
+            native_msgbox(
+                "船舶有限元工具箱 · 启动失败",
+                &format!(
+                    "窗口/图形上下文创建失败：\n\n{e}\n\n\
+                     常见原因：显卡驱动异常、无 OpenGL 支持（远程桌面/基本显示驱动）、\
+                     或被安全软件阻止创建窗口。\n\n请把这段文字截图反馈。"
+                ),
+            );
+        }
+    }
+}
