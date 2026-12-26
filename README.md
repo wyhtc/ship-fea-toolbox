@@ -1,14 +1,14 @@
-# 船舶有限元工具箱 v1.0.11（test 分支）
+# 船舶有限元工具箱 v1.0.12（test 分支）
 
 把日常做锚系泊 / 舵系 / 基座结构校核时零散用到的几个小工具合并成了一个 Windows 程序，Rust + egui 原生实现，单文件、不联网、不写注册表。
 
 ## 下载
 
-预编译 Windows 单文件：[Releases](https://github.com/wyhtc/ship-fea-toolbox/releases) → `ship-fea-toolbox-v1.0.11-windows-x64.exe`（文件名带版本号，便于区分在用版本）。
+预编译 Windows 单文件：[Releases](https://github.com/wyhtc/ship-fea-toolbox/releases) → `ship-fea-toolbox-v1.0.12-windows-x64.exe`（文件名带版本号，便于区分在用版本）。
 
 支持 Windows 7 SP1 / 8.1 / 10 / 11（x64）。Win7 兼容构建用 rustc 1.77.2 + 静态 CRT，导入表只依赖 Win7 自带 DLL，细节见 [docs/WIN7.md](docs/WIN7.md)。
 
-界面支持浅色 / 深色 / 跟随系统三档主题（v1.0.11 起，侧栏左下角切换，详见 [docs/THEME.md](docs/THEME.md)）；在 Windows 11 上会启用云母（Mica）半透明背景，Win7 / 10 自动退回不透明样式，详见 [docs/MICA.md](docs/MICA.md)；字体与字号说明见 [docs/FONT.md](docs/FONT.md)。
+界面支持浅色 / 深色 / 跟随系统三档主题（v1.0.11 起，侧栏左下角切换、点过会记住，详见 [docs/THEME.md](docs/THEME.md)）；在 Windows 11 上会启用云母（Mica）半透明背景，Win7 / 10 自动退回不透明样式，详见 [docs/MICA.md](docs/MICA.md)；字体与字号说明见 [docs/FONT.md](docs/FONT.md)。
 
 
 ## 包含的五个模块
@@ -95,7 +95,7 @@ H  = hw + tf
 ## 文件
 
 ```
-船舶有限元工具箱_v1.0.11.exe   直接双击运行，无需安装、无运行库依赖
+船舶有限元工具箱_v1.0.12.exe   直接双击运行，无需安装、无运行库依赖
 src/main.rs                   界面与绘制
 src/logic.rs                  五个模块的纯计算逻辑 + 单元测试
 assets/                       字体子集、应用图标

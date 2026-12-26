@@ -151,15 +151,84 @@ fn apply_theme_mode(ctx: &egui::Context, mode: ThemeMode) {
     ctx.request_repaint();
 }
 
-/// 环境变量预设：SHIPFEA_THEME=light|dark|system
-fn theme_from_env() -> Option<ThemeMode> {
-    let v = std::env::var_os("SHIPFEA_THEME")?;
-    match v.to_string_lossy().trim().to_ascii_lowercase().as_str() {
+/// 主题记忆文件候选：先 exe 同级（便携），再用户配置目录（exe 在只读目录时）
+fn settings_paths() -> Vec<std::path::PathBuf> {
+    let mut v = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            v.push(dir.join("ship_fea_toolbox.ini"));
+        }
+    }
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        v.push(
+            std::path::PathBuf::from(appdata)
+                .join("ShipFEAToolbox")
+                .join("settings.ini"),
+        );
+    } else if let Some(home) = std::env::var_os("HOME") {
+        v.push(
+            std::path::PathBuf::from(home)
+                .join(".config")
+                .join("ship-fea-toolbox")
+                .join("settings.ini"),
+        );
+    }
+    v
+}
+
+fn theme_key(mode: ThemeMode) -> &'static str {
+    match mode {
+        ThemeMode::Light => "light",
+        ThemeMode::Dark => "dark",
+        ThemeMode::System => "system",
+    }
+}
+
+fn parse_theme(v: &str) -> Option<ThemeMode> {
+    match v.trim().to_ascii_lowercase().as_str() {
         "light" => Some(ThemeMode::Light),
         "dark" => Some(ThemeMode::Dark),
         "system" => Some(ThemeMode::System),
         _ => None,
     }
+}
+
+/// 读上次记住的主题
+fn load_saved_theme() -> Option<ThemeMode> {
+    for p in settings_paths() {
+        let Ok(text) = std::fs::read_to_string(&p) else {
+            continue;
+        };
+        for line in text.lines() {
+            if let Some(v) = line.trim().strip_prefix("theme=") {
+                if let Some(m) = parse_theme(v) {
+                    diag(&format!("settings: 记住的主题 {} <- {}", theme_key(m), p.display()));
+                    return Some(m);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 记住主题：写第一个能写的位置，失败静默（只记日志，不影响使用）
+fn save_theme(mode: ThemeMode) {
+    for p in settings_paths() {
+        if let Some(dir) = p.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if std::fs::write(&p, format!("theme={}\n", theme_key(mode))).is_ok() {
+            diag(&format!("settings: 主题已记住 -> {}", p.display()));
+            return;
+        }
+    }
+    diag("settings: 主题记忆写入失败（目录不可写）");
+}
+
+/// 环境变量预设：SHIPFEA_THEME=light|dark|system
+fn theme_from_env() -> Option<ThemeMode> {
+    let v = std::env::var_os("SHIPFEA_THEME")?;
+    parse_theme(&v.to_string_lossy())
 }
 
 #[inline]
@@ -503,7 +572,9 @@ impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         MICA.store(mica_backdrop::try_apply(), Ordering::Relaxed);
         install_fonts(&cc.egui_ctx);
-        let mode = theme_from_env().unwrap_or(ThemeMode::System);
+        let mode = theme_from_env()
+            .or_else(load_saved_theme)
+            .unwrap_or(ThemeMode::System);
         set_theme_mode(mode);
         cc.egui_ctx.set_theme(match mode {
             ThemeMode::Light => egui::ThemePreference::Light,
@@ -608,7 +679,16 @@ impl App {
                 }
 
                 ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+                    // bottom_up：先放的贴着底边。主题开关放最底部，两行提示在它上方
                     ui.add_space(14.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(16.0);
+                        if let Some(m) = theme_switch(ui, theme_mode()) {
+                            apply_theme_mode(ctx, m);
+                            save_theme(m);
+                        }
+                    });
+                    ui.add_space(12.0);
                     ui.horizontal(|ui| {
                         ui.add_space(16.0);
                         ui.label(
@@ -625,14 +705,6 @@ impl App {
                                 .size(10.5)
                                 .color(pal().faint),
                         );
-                    });
-                    // 主题切换（浅色 / 深色 / 跟随系统）
-                    ui.add_space(12.0);
-                    ui.horizontal(|ui| {
-                        ui.add_space(16.0);
-                        if let Some(m) = theme_switch(ui, theme_mode()) {
-                            apply_theme_mode(ctx, m);
-                        }
                     });
                 });
             });
