@@ -13,6 +13,7 @@ use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, FontFamily, FontId, Layout, Margin, Pos2, Rect,
     Response, RichText, Rounding, Sense, Shape, Stroke, TextStyle, Vec2,
 };
+use std::sync::atomic::{AtomicBool, Ordering};
 use toolbox_core as logic;
 
 // ==================== 主题色 ====================
@@ -35,6 +36,44 @@ const HOVER: Color32 = Color32::from_rgb(0xE9, 0xEE, 0xF8);
 const GREEN: Color32 = Color32::from_rgb(0x0F, 0xA9, 0x68);
 const TEAL: Color32 = Color32::from_rgb(0x0E, 0x9B, 0x8A);
 const AUTHOR: &str = "王岩浩";
+
+// ==================== Windows 11 云母（Mica）背景 ====================
+// 说明：Win11 22H2+ 用 DwmSetWindowAttribute(DWMWA_SYSTEMBACKDROP_TYPE) 开启 Mica，
+// 需要窗口本身是透明窗口、且界面各层填色带 alpha，云母才透得出来。
+// 开启失败（Win7/8/10、或系统禁止）时所有填色自动退回不透明版本，外观与旧版一致。
+static MICA: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+fn mica() -> bool {
+    MICA.load(Ordering::Relaxed)
+}
+
+/// 给颜色加 alpha（仅在 Mica 生效时使用）
+#[inline]
+fn translucent(base: Color32, a: u8) -> Color32 {
+    Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), a)
+}
+
+/// 卡片底色
+fn card_fill() -> Color32 {
+    if mica() { translucent(CARD, 206) } else { CARD }
+}
+/// 侧边栏 / 状态栏 / 弹窗底色
+fn pane_fill() -> Color32 {
+    if mica() { translucent(CARD, 180) } else { CARD }
+}
+/// 主内容区底色
+fn bg_fill() -> Color32 {
+    if mica() { translucent(BG, 112) } else { BG }
+}
+/// 输入框 / 指标块底色
+fn field_fill() -> Color32 {
+    if mica() { translucent(FIELD_BG, 222) } else { FIELD_BG }
+}
+/// 只读文本域底色
+fn readonly_fill() -> Color32 {
+    if mica() { translucent(READONLY_BG, 198) } else { READONLY_BG }
+}
 
 // ==================== 嵌入资源 ====================
 const APP_ICON_RGBA: &[u8] = include_bytes!("../assets/icon_256.rgba");
@@ -233,6 +272,7 @@ struct App {
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        MICA.store(mica_backdrop::try_apply(), Ordering::Relaxed);
         install_fonts(&cc.egui_ctx);
         install_style(&cc.egui_ctx);
         Self {
@@ -262,7 +302,7 @@ impl App {
         egui::SidePanel::left("nav")
             .exact_width(214.0)
             .resizable(false)
-            .frame(egui::Frame::none().fill(CARD))
+            .frame(egui::Frame::none().fill(pane_fill()))
             .show(ctx, |ui| {
                 ui.add_space(18.0);
                 ui.horizontal(|ui| {
@@ -370,7 +410,7 @@ impl App {
 
         egui::TopBottomPanel::bottom("status")
             .exact_height(30.0)
-            .frame(egui::Frame::none().fill(CARD).inner_margin(Margin {
+            .frame(egui::Frame::none().fill(pane_fill()).inner_margin(Margin {
                 left: 16.0,
                 right: 16.0,
                 top: 0.0,
@@ -1155,7 +1195,7 @@ impl App {
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .frame(
                 egui::Frame::none()
-                    .fill(CARD)
+                    .fill(pane_fill())
                     .stroke(Stroke::new(1.0_f32, BORDER))
                     .rounding(Rounding::same(12.0))
                     .inner_margin(Margin::symmetric(22.0, 18.0))
@@ -1190,6 +1230,15 @@ impl App {
 }
 
 impl eframe::App for App {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        // 云母透出需要 alpha=0 的清屏；未启用云母时保持不透明底色
+        if mica() {
+            [0.0, 0.0, 0.0, 0.0]
+        } else {
+            BG.to_normalized_gamma_f32()
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let mut jump: Option<usize> = None;
         ctx.input_mut(|i| {
@@ -1231,7 +1280,7 @@ impl eframe::App for App {
             .show(ctx, |_| {});
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(BG).inner_margin(Margin {
+            .frame(egui::Frame::none().fill(bg_fill()).inner_margin(Margin {
                 left: 16.0,
                 right: 14.0,
                 top: 14.0,
@@ -1300,17 +1349,17 @@ fn install_style(ctx: &egui::Context) {
     .into();
 
     let mut v = egui::Visuals::light();
-    v.panel_fill = BG;
-    v.window_fill = CARD;
-    v.extreme_bg_color = FIELD_BG;
+    v.panel_fill = bg_fill();
+    v.window_fill = if mica() { Color32::TRANSPARENT } else { CARD };
+    v.extreme_bg_color = field_fill();
     v.override_text_color = Some(TEXT);
     v.selection.bg_fill = ACCENT_LIGHT;
     v.selection.stroke = Stroke::new(1.0_f32, ACCENT);
-    v.widgets.noninteractive.bg_fill = CARD;
+    v.widgets.noninteractive.bg_fill = card_fill();
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER);
     v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT);
-    v.widgets.inactive.bg_fill = FIELD_BG;
-    v.widgets.inactive.weak_bg_fill = CARD;
+    v.widgets.inactive.bg_fill = field_fill();
+    v.widgets.inactive.weak_bg_fill = card_fill();
     v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, FIELD_BORDER);
     v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT);
     v.widgets.hovered.bg_fill = ACCENT_LIGHT;
@@ -1378,7 +1427,7 @@ fn radio_chip(ui: &mut egui::Ui, label: &str, selected: bool) -> Response {
     } else if hovered {
         (HOVER, Stroke::new(1.0_f32, ACCENT), MUTED)
     } else {
-        (CARD, Stroke::new(1.0_f32, BORDER), MUTED)
+        (card_fill(), Stroke::new(1.0_f32, BORDER), MUTED)
     };
 
     let p = ui.painter();
@@ -1428,7 +1477,7 @@ fn bolt_table(ui: &mut egui::Ui, start: usize, end: usize) {
     p.rect_filled(
         Rect::from_min_size(rect.min, Vec2::new(w, hdr_h)),
         Rounding::same(6.0),
-        FIELD_BG,
+        field_fill(),
     );
 
     let mut xs = [0.0_f32; 4];
@@ -1494,7 +1543,7 @@ fn bolt_table(ui: &mut egui::Ui, start: usize, end: usize) {
 
 fn card(ui: &mut egui::Ui, pad: (f32, f32), add: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::none()
-        .fill(CARD)
+        .fill(card_fill())
         .stroke(Stroke::new(1.0_f32, BORDER))
         .rounding(Rounding::same(10.0))
         .inner_margin(Margin::symmetric(pad.0, pad.1))
@@ -1534,7 +1583,7 @@ fn tab_button(ui: &mut egui::Ui, text: &str, selected: bool) -> Response {
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
 
     let (fill, stroke, color) = if selected {
-        (CARD, Stroke::new(1.0_f32, BORDER), ACCENT)
+        (card_fill(), Stroke::new(1.0_f32, BORDER), ACCENT)
     } else if response.hovered() {
         (HOVER, Stroke::NONE, TEXT)
     } else {
@@ -1573,7 +1622,7 @@ fn chip(ui: &mut egui::Ui, text: &str) -> bool {
     let (fill, stroke, color) = if resp.hovered() {
         (ACCENT_LIGHT, Stroke::new(1.0_f32, ACCENT), ACCENT)
     } else {
-        (FIELD_BG, Stroke::new(1.0_f32, FIELD_BORDER), MUTED)
+        (field_fill(), Stroke::new(1.0_f32, FIELD_BORDER), MUTED)
     };
     ui.painter().rect(rect, Rounding::same(7.0), fill, stroke);
     ui.painter().text(
@@ -1605,7 +1654,7 @@ fn flat_button(ui: &mut egui::Ui, text: &str, primary: bool) -> Response {
     } else if hovered {
         (HOVER, Stroke::new(1.0_f32, ACCENT), ACCENT_DARK)
     } else {
-        (CARD, Stroke::new(1.0_f32, BORDER), ACCENT)
+        (card_fill(), Stroke::new(1.0_f32, BORDER), ACCENT)
     };
 
     let p = ui.painter();
@@ -1643,7 +1692,7 @@ fn labeled_field(ui: &mut egui::Ui, label: &str, value: &mut String) {
             Stroke::new(1.0_f32, FIELD_BORDER)
         };
         egui::Frame::none()
-            .fill(FIELD_BG)
+            .fill(field_fill())
             .stroke(stroke)
             .rounding(Rounding::same(7.0))
             .show(ui, |ui| {
@@ -1663,7 +1712,7 @@ fn labeled_field(ui: &mut egui::Ui, label: &str, value: &mut String) {
 /// 结果数值块：小标签 + 大号等宽数字 + 单位
 fn metric_box(ui: &mut egui::Ui, label: &str, value: String, unit: &str, color: Color32) {
     egui::Frame::none()
-        .fill(FIELD_BG)
+        .fill(field_fill())
         .stroke(Stroke::new(1.0_f32, BORDER))
         .rounding(Rounding::same(9.0))
         .inner_margin(Margin::symmetric(12.0, 7.0))
@@ -1723,11 +1772,11 @@ fn text_area(
     let focused = ui.memory(|m| m.has_focus(id));
 
     let (fill, stroke) = if read_only {
-        (READONLY_BG, Stroke::new(1.0_f32, BORDER))
+        (readonly_fill(), Stroke::new(1.0_f32, BORDER))
     } else if focused {
-        (FIELD_BG, Stroke::new(1.5_f32, ACCENT))
+        (field_fill(), Stroke::new(1.5_f32, ACCENT))
     } else {
-        (FIELD_BG, Stroke::new(1.0_f32, FIELD_BORDER))
+        (field_fill(), Stroke::new(1.0_f32, FIELD_BORDER))
     };
 
     egui::Frame::none()
@@ -1950,7 +1999,7 @@ fn draw_force_diagram(ui: &mut egui::Ui, force: f64, angle: f64, valid: bool) {
         Sense::hover(),
     );
     let rect = resp.rect;
-    p.rect_filled(rect, Rounding::same(9.0), FIELD_BG);
+    p.rect_filled(rect, Rounding::same(9.0), field_fill());
 
     let origin = pos2(rect.left() + 66.0, rect.top() + 60.0);
     p.line_segment(
@@ -2063,7 +2112,7 @@ fn draw_bulb_diagram(ui: &mut egui::Ui, res: Option<logic::BulbResult>) {
         Sense::hover(),
     );
     let rect = resp.rect;
-    p.rect_filled(rect, Rounding::same(9.0), FIELD_BG);
+    p.rect_filled(rect, Rounding::same(9.0), field_fill());
 
     let Some(r) = res else {
         p.text(
@@ -2320,6 +2369,130 @@ fn install_diagnostics() {
     }));
 }
 
+// ==================== Windows 11 云母背景（平台实现） ====================
+#[cfg(not(windows))]
+mod mica_backdrop {
+    pub fn try_apply() -> bool {
+        false
+    }
+}
+
+#[cfg(windows)]
+mod mica_backdrop {
+    //! 只做三件事：让 DWM 背景延伸到客户区、开启 Mica、设置圆角。
+    //! 全部走 dwmapi 的公开接口；Win7/8/10 上调用会返回错误，界面随即退回不透明样式。
+
+    use std::ffi::c_void;
+
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(hwnd: isize, attr: u32, value: *const c_void, size: u32) -> i32;
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn EnumWindows(cb: extern "system" fn(isize, isize) -> i32, lparam: isize) -> i32;
+        fn GetClassNameW(hwnd: isize, buf: *mut u16, max: i32) -> i32;
+        fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcessId() -> u32;
+    }
+
+    // DWM 属性编号（Windows SDK 里的枚举值）
+    const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    const DWMWA_SYSTEMBACKDROP_TYPE: u32 = 38;
+    /// Win11 21H2 的旧编号，22H2 起换成 38
+    const DWMWA_MICA_LEGACY: u32 = 1029;
+
+    const DWMWCP_ROUND: u32 = 2;
+    const DWMSBT_MAINWINDOW: u32 = 2; // Mica
+
+    unsafe fn set_u32(hwnd: isize, attr: u32, value: u32) -> bool {
+        DwmSetWindowAttribute(
+            hwnd,
+            attr,
+            &value as *const u32 as *const c_void,
+            std::mem::size_of::<u32>() as u32,
+        ) >= 0
+    }
+
+    /// 枚举本进程的顶层窗口：优先取 winit 主窗口（类名 "Window Class"），
+    /// 跳过事件循环内部用的 "Winit Thread Event Target"。
+    struct Search {
+        found: isize,
+        fallback: isize,
+    }
+
+    extern "system" fn enum_cb(hwnd: isize, lparam: isize) -> i32 {
+        let search = unsafe { &mut *(lparam as *mut Search) };
+        unsafe {
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid != GetCurrentProcessId() {
+                return 1;
+            }
+            let mut buf = [0u16; 128];
+            let n = GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+            let name = if n > 0 {
+                String::from_utf16_lossy(&buf[..n as usize])
+            } else {
+                String::new()
+            };
+            if name.contains("Event Target") {
+                return 1;
+            }
+            if name == "Window Class" || name.contains("winit") || name.contains("eframe") {
+                search.found = hwnd;
+                return 0;
+            }
+            if search.fallback == 0 {
+                search.fallback = hwnd;
+            }
+            1
+        }
+    }
+
+    fn find_window() -> Option<isize> {
+        let mut search = Search { found: 0, fallback: 0 };
+        unsafe {
+            EnumWindows(enum_cb, &mut search as *mut Search as isize);
+        }
+        let hwnd = if search.found != 0 {
+            search.found
+        } else {
+            search.fallback
+        };
+        if hwnd == 0 { None } else { Some(hwnd) }
+    }
+
+    pub fn try_apply() -> bool {
+        if std::env::var_os("SHIPFEA_NO_MICA").is_some() {
+            return false;
+        }
+        let Some(hwnd) = find_window() else { return false };
+        unsafe {
+            // Win11 22H2+：系统背景类型 = Mica
+            let mut ok = set_u32(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_MAINWINDOW);
+            if !ok {
+                // Win11 21H2：旧属性，1 表示启用云母
+                ok = set_u32(hwnd, DWMWA_MICA_LEGACY, 1);
+            }
+            if !ok {
+                return false;
+            }
+            // 圆角（Win11）
+            let _ = set_u32(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND);
+            // 强制浅色：系统深色模式下云母会变暗，白底深字会看不清
+            let _ = set_u32(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, 0);
+            true
+        }
+    }
+}
+
 fn main() {
     install_diagnostics();
 
@@ -2332,13 +2505,14 @@ fn main() {
             .with_inner_size([1104.0, 812.0])
             .with_min_inner_size([1010.0, 720.0])
             .with_icon(icon)
-            .with_title("船舶有限元工具箱 v1.0"),
+            .with_transparent(true)
+            .with_title(concat!("船舶有限元工具箱 v", env!("CARGO_PKG_VERSION"))),
         ..Default::default()
     };
 
     diag("step3: run_native 进入事件循环");
     match eframe::run_native(
-        "船舶有限元工具箱 v1.0",
+        concat!("船舶有限元工具箱 v", env!("CARGO_PKG_VERSION")),
         options,
         Box::new(|cc| {
             diag("step4: 创建 App（注册字体）");
