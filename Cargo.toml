@@ -2,6 +2,7 @@
 name = "ship_fea_toolbox"
 version = "1.0.5"
 edition = "2021"
+rust-version = "1.77"
 description = "船舶有限元工具箱（Rust 原生版）"
 build = "build.rs"
 
