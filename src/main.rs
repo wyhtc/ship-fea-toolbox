@@ -13,28 +13,244 @@ use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, FontFamily, FontId, Layout, Margin, Pos2, Rect,
     Response, RichText, Rounding, Sense, Shape, Stroke, TextStyle, Vec2,
 };
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use toolbox_core as logic;
 
 // ==================== 主题色 ====================
-const BG: Color32 = Color32::from_rgb(0xF2, 0xF4, 0xF8);
-const CARD: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF);
-const BORDER: Color32 = Color32::from_rgb(0xE2, 0xE7, 0xF0);
-const FIELD_BG: Color32 = Color32::from_rgb(0xF2, 0xF5, 0xFA);
-const READONLY_BG: Color32 = Color32::from_rgb(0xEF, 0xF3, 0xF9);
-const FIELD_BORDER: Color32 = Color32::from_rgb(0xC2, 0xCE, 0xE2);
-const FIELD_BORDER_HOVER: Color32 = Color32::from_rgb(0x8F, 0xA3, 0xC6);
-const TEXT: Color32 = Color32::from_rgb(0x1B, 0x21, 0x30);
-const MUTED: Color32 = Color32::from_rgb(0x78, 0x82, 0x9A);
-const FAINT: Color32 = Color32::from_rgb(0xA3, 0xAB, 0xBB);
-const SCROLL_HANDLE: Color32 = Color32::from_rgb(0xC2, 0xCE, 0xE2);
-const SCROLL_HANDLE_HOVER: Color32 = Color32::from_rgb(0x8F, 0xA3, 0xC6);
-const ACCENT: Color32 = Color32::from_rgb(0x2F, 0x6B, 0xFF);
-const ACCENT_DARK: Color32 = Color32::from_rgb(0x1E, 0x53, 0xDA);
-const ACCENT_LIGHT: Color32 = Color32::from_rgb(0xEA, 0xF0, 0xFF);
-const HOVER: Color32 = Color32::from_rgb(0xE9, 0xEE, 0xF8);
-const GREEN: Color32 = Color32::from_rgb(0x0F, 0xA9, 0x68);
-const TEAL: Color32 = Color32::from_rgb(0x0E, 0x9B, 0x8A);
+/// 主题模式：浅色 / 深色 / 跟随系统
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ThemeMode {
+    Light,
+    Dark,
+    System,
+}
+
+static THEME_MODE: AtomicU8 = AtomicU8::new(2); // 0 浅 1 深 2 跟随系统
+static DARK_UI: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+fn theme_mode() -> ThemeMode {
+    match THEME_MODE.load(Ordering::Relaxed) {
+        0 => ThemeMode::Light,
+        1 => ThemeMode::Dark,
+        _ => ThemeMode::System,
+    }
+}
+
+#[inline]
+fn set_theme_mode(mode: ThemeMode) {
+    THEME_MODE.store(
+        match mode {
+            ThemeMode::Light => 0,
+            ThemeMode::Dark => 1,
+            ThemeMode::System => 2,
+        },
+        Ordering::Relaxed,
+    );
+}
+
+/// 当前是否按深色排色（每帧在 update 开头按模式与系统主题刷新）
+#[inline]
+fn dark() -> bool {
+    DARK_UI.load(Ordering::Relaxed)
+}
+
+/// 一套界面配色。浅色 / 深色只换这张表，绘制代码不用分支。
+struct Palette {
+    bg: Color32,
+    card: Color32,
+    /// 侧栏 / 状态栏 / 弹窗底色（深色下比卡片更沉一档）
+    pane: Color32,
+    border: Color32,
+    field_bg: Color32,
+    readonly_bg: Color32,
+    field_border: Color32,
+    field_border_hover: Color32,
+    text: Color32,
+    muted: Color32,
+    faint: Color32,
+    scroll_handle: Color32,
+    scroll_handle_hover: Color32,
+    accent: Color32,
+    accent_dark: Color32,
+    accent_light: Color32,
+    hover: Color32,
+    green: Color32,
+    teal: Color32,
+    /// 弹窗遮罩
+    scrim: Color32,
+}
+
+const LIGHT_PAL: Palette = Palette {
+    bg: Color32::from_rgb(0xF2, 0xF4, 0xF8),
+    card: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+    pane: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+    border: Color32::from_rgb(0xE2, 0xE7, 0xF0),
+    field_bg: Color32::from_rgb(0xF2, 0xF5, 0xFA),
+    readonly_bg: Color32::from_rgb(0xEF, 0xF3, 0xF9),
+    field_border: Color32::from_rgb(0xC2, 0xCE, 0xE2),
+    field_border_hover: Color32::from_rgb(0x8F, 0xA3, 0xC6),
+    text: Color32::from_rgb(0x1B, 0x21, 0x30),
+    muted: Color32::from_rgb(0x78, 0x82, 0x9A),
+    faint: Color32::from_rgb(0xA3, 0xAB, 0xBB),
+    scroll_handle: Color32::from_rgb(0xC2, 0xCE, 0xE2),
+    scroll_handle_hover: Color32::from_rgb(0x8F, 0xA3, 0xC6),
+    accent: Color32::from_rgb(0x2F, 0x6B, 0xFF),
+    accent_dark: Color32::from_rgb(0x1E, 0x53, 0xDA),
+    accent_light: Color32::from_rgb(0xEA, 0xF0, 0xFF),
+    hover: Color32::from_rgb(0xE9, 0xEE, 0xF8),
+    green: Color32::from_rgb(0x0F, 0xA9, 0x68),
+    teal: Color32::from_rgb(0x0E, 0x9B, 0x8A),
+    scrim: Color32::from_rgba_premultiplied(0, 0, 0, 40),
+};
+
+const DARK_PAL: Palette = Palette {
+    bg: Color32::from_rgb(0x14, 0x17, 0x1C),
+    card: Color32::from_rgb(0x1B, 0x1F, 0x26),
+    pane: Color32::from_rgb(0x10, 0x12, 0x16),
+    border: Color32::from_rgb(0x2A, 0x30, 0x39),
+    field_bg: Color32::from_rgb(0x23, 0x28, 0x30),
+    readonly_bg: Color32::from_rgb(0x1F, 0x24, 0x2B),
+    field_border: Color32::from_rgb(0x3A, 0x42, 0x4D),
+    field_border_hover: Color32::from_rgb(0x55, 0x60, 0x6E),
+    text: Color32::from_rgb(0xE7, 0xEA, 0xF0),
+    muted: Color32::from_rgb(0xA0, 0xA8, 0xB4),
+    faint: Color32::from_rgb(0x6F, 0x77, 0x83),
+    scroll_handle: Color32::from_rgb(0x3A, 0x42, 0x4D),
+    scroll_handle_hover: Color32::from_rgb(0x55, 0x60, 0x6E),
+    accent: Color32::from_rgb(0x4C, 0x8D, 0xFF),
+    accent_dark: Color32::from_rgb(0x3B, 0x78, 0xE0),
+    accent_light: Color32::from_rgb(0x23, 0x32, 0x4A),
+    hover: Color32::from_rgb(0x24, 0x2A, 0x32),
+    green: Color32::from_rgb(0x34, 0xC4, 0x8A),
+    teal: Color32::from_rgb(0x2A, 0xB3, 0xA3),
+    scrim: Color32::from_rgba_premultiplied(0, 0, 0, 130),
+};
+
+/// 按模式 + 系统主题解析当前是否深色
+fn resolve_dark(ctx: &egui::Context) -> bool {
+    match theme_mode() {
+        ThemeMode::Light => false,
+        ThemeMode::Dark => true,
+        ThemeMode::System => matches!(ctx.system_theme(), Some(egui::Theme::Dark)),
+    }
+}
+
+/// 切换模式：同步 egui 的 theme preference，并让云母切浅/深
+fn apply_theme_mode(ctx: &egui::Context, mode: ThemeMode) {
+    set_theme_mode(mode);
+    ctx.set_theme(match mode {
+        ThemeMode::Light => egui::ThemePreference::Light,
+        ThemeMode::Dark => egui::ThemePreference::Dark,
+        ThemeMode::System => egui::ThemePreference::System,
+    });
+    let d = resolve_dark(ctx);
+    DARK_UI.store(d, Ordering::Relaxed);
+    mica_backdrop::set_dark(d);
+    install_style(ctx);
+    ctx.request_repaint();
+}
+
+/// 环境变量预设：SHIPFEA_THEME=light|dark|system
+fn theme_from_env() -> Option<ThemeMode> {
+    let v = std::env::var_os("SHIPFEA_THEME")?;
+    match v.to_string_lossy().trim().to_ascii_lowercase().as_str() {
+        "light" => Some(ThemeMode::Light),
+        "dark" => Some(ThemeMode::Dark),
+        "system" => Some(ThemeMode::System),
+        _ => None,
+    }
+}
+
+#[inline]
+fn pal() -> &'static Palette {
+    if dark() { &DARK_PAL } else { &LIGHT_PAL }
+}
+
+fn install_style(ctx: &egui::Context) {
+    let mut style = (*ctx.style()).clone();
+    style.spacing.scroll.floating = false;
+    style.spacing.item_spacing = Vec2::new(10.0, 8.0);
+    style.spacing.button_padding = Vec2::new(14.0, 6.0);
+    style.text_styles = [
+        (TextStyle::Heading, FontId::new(19.0, FontFamily::Proportional)),
+        (TextStyle::Body, FontId::new(14.0, FontFamily::Proportional)),
+        (TextStyle::Button, FontId::new(14.0, FontFamily::Proportional)),
+        (TextStyle::Small, FontId::new(12.0, FontFamily::Proportional)),
+        (TextStyle::Monospace, FontId::new(13.5, FontFamily::Monospace)),
+    ]
+    .into();
+
+    let mut v = if dark() {
+        egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
+    };
+    v.panel_fill = bg_fill();
+    v.window_fill = if mica() {
+        Color32::TRANSPARENT
+    } else {
+        pal().card
+    };
+    v.extreme_bg_color = field_fill();
+    v.override_text_color = Some(pal().text);
+    v.selection.bg_fill = pal().accent_light;
+    v.selection.stroke = Stroke::new(1.0_f32, pal().accent);
+    v.widgets.noninteractive.bg_fill = card_fill();
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, pal().border);
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, pal().text);
+    v.widgets.inactive.bg_fill = field_fill();
+    v.widgets.inactive.weak_bg_fill = card_fill();
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, pal().field_border);
+    v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, pal().text);
+    v.widgets.hovered.bg_fill = pal().accent_light;
+    v.widgets.hovered.weak_bg_fill = pal().accent_light;
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, pal().field_border_hover);
+    v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, pal().text);
+    v.widgets.active.bg_fill = pal().accent_light;
+    v.widgets.active.weak_bg_fill = pal().accent_light;
+    v.widgets.active.bg_stroke = Stroke::new(1.5_f32, pal().accent);
+    v.widgets.active.fg_stroke = Stroke::new(1.0_f32, pal().text);
+    v.widgets.open.bg_stroke = Stroke::new(1.0_f32, pal().accent);
+    v.window_rounding = Rounding::same(12.0);
+    style.visuals = v;
+
+    ctx.set_style(style);
+}
+
+// ==================== 通用控件 ====================
+/// 螺栓规格：(公称直径 de, 螺距 p, 螺纹处有效直径, 有效面积 Ae)
+pub const BOLTS: [(f64, f64, f64, u32); 28] = [
+    (10.0, 1.5, 8.59, 58),
+    (12.0, 1.8, 10.36, 84),
+    (14.0, 2.0, 12.12, 115),
+    (16.0, 2.0, 14.12, 157),
+    (18.0, 2.5, 15.65, 192),
+    (20.0, 2.5, 17.65, 245),
+    (22.0, 2.5, 19.65, 303),
+    (24.0, 3.0, 21.19, 352),
+    (27.0, 3.0, 24.19, 459),
+    (30.0, 3.5, 26.72, 560),
+    (33.0, 3.5, 29.72, 693),
+    (36.0, 4.0, 32.25, 816),
+    (39.0, 4.0, 35.25, 975),
+    (42.0, 4.5, 37.78, 1120),
+    (45.0, 4.5, 40.78, 1305),
+    (48.0, 5.0, 43.31, 1472),
+    (52.0, 5.0, 47.31, 1757),
+    (56.0, 5.5, 50.84, 2029),
+    (60.0, 5.5, 54.84, 2361),
+    (64.0, 6.0, 58.37, 2675),
+    (68.0, 6.0, 62.37, 3054),
+    (72.0, 6.0, 66.37, 3458),
+    (76.0, 6.0, 70.37, 3887),
+    (80.0, 6.0, 74.37, 4342),
+    (85.0, 6.0, 79.37, 4945),
+    (90.0, 6.0, 84.37, 5588),
+    (95.0, 6.0, 89.37, 6270),
+    (100.0, 6.0, 94.37, 6991),
+];
+
 const AUTHOR: &str = "王岩浩";
 
 // ==================== Windows 11 云母（Mica）背景 ====================
@@ -56,23 +272,27 @@ fn translucent(base: Color32, a: u8) -> Color32 {
 
 /// 卡片底色
 fn card_fill() -> Color32 {
-    if mica() { translucent(CARD, 206) } else { CARD }
+    if mica() { translucent(pal().card, 206) } else { pal().card }
 }
 /// 侧边栏 / 状态栏 / 弹窗底色
 fn pane_fill() -> Color32 {
-    if mica() { translucent(CARD, 180) } else { CARD }
+    if mica() {
+        translucent(pal().pane, 180)
+    } else {
+        pal().pane
+    }
 }
 /// 主内容区底色
 fn bg_fill() -> Color32 {
-    if mica() { translucent(BG, 112) } else { BG }
+    if mica() { translucent(pal().bg, 112) } else { pal().bg }
 }
 /// 输入框 / 指标块底色
 fn field_fill() -> Color32 {
-    if mica() { translucent(FIELD_BG, 222) } else { FIELD_BG }
+    if mica() { translucent(pal().field_bg, 222) } else { pal().field_bg }
 }
 /// 只读文本域底色
 fn readonly_fill() -> Color32 {
-    if mica() { translucent(READONLY_BG, 198) } else { READONLY_BG }
+    if mica() { translucent(pal().readonly_bg, 198) } else { pal().readonly_bg }
 }
 
 // ==================== 嵌入资源 ====================
@@ -283,6 +503,16 @@ impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         MICA.store(mica_backdrop::try_apply(), Ordering::Relaxed);
         install_fonts(&cc.egui_ctx);
+        let mode = theme_from_env().unwrap_or(ThemeMode::System);
+        set_theme_mode(mode);
+        cc.egui_ctx.set_theme(match mode {
+            ThemeMode::Light => egui::ThemePreference::Light,
+            ThemeMode::Dark => egui::ThemePreference::Dark,
+            ThemeMode::System => egui::ThemePreference::System,
+        });
+        let d = resolve_dark(&cc.egui_ctx);
+        DARK_UI.store(d, Ordering::Relaxed);
+        mica_backdrop::set_dark(d);
         install_style(&cc.egui_ctx);
         Self {
             page: 0,
@@ -322,11 +552,11 @@ impl App {
                     ui.add_space(2.0);
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 1.0;
-                        ui.label(RichText::new("船舶有限元工具箱").size(14.5).color(TEXT));
+                        ui.label(RichText::new("船舶有限元工具箱").size(14.5).color(pal().text));
                         ui.label(
                             RichText::new(format!("Ship FEA Toolbox v{}", env!("CARGO_PKG_VERSION")))
                                 .size(10.5)
-                                .color(FAINT),
+                                .color(pal().faint),
                         );
                     });
                 });
@@ -334,7 +564,7 @@ impl App {
                 ui.add_space(18.0);
                 ui.horizontal(|ui| {
                     ui.add_space(16.0);
-                    ui.label(RichText::new("功能模块").size(11.0).color(FAINT));
+                    ui.label(RichText::new("功能模块").size(11.0).color(pal().faint));
                 });
                 ui.add_space(6.0);
 
@@ -345,16 +575,16 @@ impl App {
                         let (rect, resp) = ui.allocate_exact_size(vec2(w, 40.0), Sense::click());
                         let selected = self.page == i;
                         let fill = if selected {
-                            ACCENT_LIGHT
+                            pal().accent_light
                         } else if resp.hovered() {
-                            HOVER
+                            pal().hover
                         } else {
                             Color32::TRANSPARENT
                         };
                         if fill != Color32::TRANSPARENT {
                             ui.painter().rect_filled(rect, Rounding::same(9.0), fill);
                         }
-                        let color = if selected { ACCENT } else { MUTED };
+                        let color = if selected { pal().accent } else { pal().muted };
                         let icon_rect = Rect::from_center_size(
                             pos2(rect.left() + 22.0, rect.center().y),
                             vec2(18.0, 18.0),
@@ -365,7 +595,7 @@ impl App {
                             Align2::LEFT_CENTER,
                             title,
                             FontId::new(13.5, FontFamily::Proportional),
-                            if selected { ACCENT } else { TEXT },
+                            if selected { pal().accent } else { pal().text },
                         );
                         if resp.hovered() {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -384,7 +614,7 @@ impl App {
                         ui.label(
                             RichText::new("单文件 · 无运行库依赖")
                                 .size(10.5)
-                                .color(FAINT),
+                                .color(pal().faint),
                         );
                     });
                     ui.add_space(4.0);
@@ -393,8 +623,16 @@ impl App {
                         ui.label(
                             RichText::new("Ctrl+1…5 切换模块")
                                 .size(10.5)
-                                .color(FAINT),
+                                .color(pal().faint),
                         );
+                    });
+                    // 主题切换（浅色 / 深色 / 跟随系统）
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(16.0);
+                        if let Some(m) = theme_switch(ui, theme_mode()) {
+                            apply_theme_mode(ctx, m);
+                        }
                     });
                 });
             });
@@ -402,7 +640,7 @@ impl App {
         egui::SidePanel::left("nav_sep")
             .exact_width(1.0)
             .resizable(false)
-            .frame(egui::Frame::none().fill(BORDER))
+            .frame(egui::Frame::none().fill(pal().border))
             .show(ctx, |_| {});
 
         if let Some(i) = switch_to {
@@ -415,7 +653,7 @@ impl App {
     fn status_bar(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::bottom("status_sep")
             .exact_height(1.0)
-            .frame(egui::Frame::none().fill(BORDER))
+            .frame(egui::Frame::none().fill(pal().border))
             .show(ctx, |_| {});
 
         egui::TopBottomPanel::bottom("status")
@@ -428,17 +666,17 @@ impl App {
             }))
             .show(ctx, |ui| {
                 let color = match self.tone {
-                    Tone::Ok => GREEN,
-                    Tone::Neutral => MUTED,
+                    Tone::Ok => pal().green,
+                    Tone::Neutral => pal().muted,
                 };
                 ui.horizontal_centered(|ui| {
                     ui.label(RichText::new("●").size(10.0).color(color));
-                    ui.label(RichText::new(&self.status).size(12.0).color(MUTED));
+                    ui.label(RichText::new(&self.status).size(12.0).color(pal().muted));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
                             RichText::new(format!("作者 {} · {}", AUTHOR, env!("BUILD_DATE")))
                                 .size(12.0)
-                                .color(FAINT),
+                                .color(pal().faint),
                         )
                         .on_hover_text("四个模块均为本地计算，不联网、不写注册表");
                     });
@@ -451,19 +689,19 @@ impl App {
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 3.0;
-                ui.label(RichText::new(PAGES[self.page]).size(19.0).color(TEXT));
-                ui.label(RichText::new(PAGE_SUBS[self.page]).size(12.0).color(MUTED));
+                ui.label(RichText::new(PAGES[self.page]).size(19.0).color(pal().text));
+                ui.label(RichText::new(PAGE_SUBS[self.page]).size(12.0).color(pal().muted));
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 egui::Frame::none()
-                    .fill(ACCENT_LIGHT)
+                    .fill(pal().accent_light)
                     .rounding(Rounding::same(6.0))
                     .inner_margin(Margin::symmetric(10.0, 4.0))
                     .show(ui, |ui| {
                         ui.label(
                             RichText::new(format!("Rust 原生 v{}", env!("CARGO_PKG_VERSION")))
                                 .size(12.0)
-                                .color(ACCENT),
+                                .color(pal().accent),
                         );
                     });
             });
@@ -485,7 +723,7 @@ impl App {
             });
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("常用角度").size(11.5).color(FAINT));
+                ui.label(RichText::new("常用角度").size(11.5).color(pal().faint));
                 for a in [0, 15, 30, 45, 60, 90] {
                     if chip(ui, &format!("{}°", a)) {
                         st.angle = format!("{}", a);
@@ -516,7 +754,7 @@ impl App {
                 ui,
                 "分力结果",
                 None,
-                Some(RichText::new("结果与输入同单位").size(12.0).color(MUTED).into()),
+                Some(RichText::new("结果与输入同单位").size(12.0).color(pal().muted).into()),
             );
             ui.add_space(10.0);
             ui.horizontal_top(|ui| {
@@ -527,7 +765,7 @@ impl App {
                         "水平向右分力 Fx",
                         if valid { logic::fmt2(fx) } else { "--".into() },
                         "kN",
-                        ACCENT,
+                        pal().accent,
                     );
                     ui.add_space(8.0);
                     metric_box(
@@ -535,7 +773,7 @@ impl App {
                         "垂直向下分力 Fy",
                         if valid { logic::fmt2(fy) } else { "--".into() },
                         "kN",
-                        TEAL,
+                        pal().teal,
                     );
                     ui.add_space(10.0);
                     let check = if valid {
@@ -546,7 +784,7 @@ impl App {
                     } else {
                         "输入合力与角度后自动计算，无需点按钮".to_string()
                     };
-                    ui.label(RichText::new(check).size(11.5).color(FAINT));
+                    ui.label(RichText::new(check).size(11.5).color(pal().faint));
                     ui.add_space(6.0);
                     if secondary_button(ui, "复制结果").clicked() && valid {
                         copy_text(
@@ -593,7 +831,7 @@ impl App {
                 cols[1].label(
                     RichText::new("例：14 → t_c 1.90、t_net 12.10")
                         .size(11.5)
-                        .color(FAINT),
+                        .color(pal().faint),
                 );
             });
         });
@@ -608,7 +846,7 @@ impl App {
                 Some(
                     RichText::new("t_net = t − t_c")
                         .size(12.0)
-                        .color(MUTED)
+                        .color(pal().muted)
                         .into(),
                 ),
             );
@@ -618,9 +856,9 @@ impl App {
                     .unwrap_or_else(|| "--".into())
             };
             ui.columns(3, |cols| {
-                metric_box(&mut cols[0], "原始板厚 t", pick(|r| r.t), "mm", TEXT);
-                metric_box(&mut cols[1], "腐蚀余量 t_c", pick(|r| r.tc), "mm", MUTED);
-                metric_box(&mut cols[2], "净板厚 t_net", pick(|r| r.tnet), "mm", ACCENT);
+                metric_box(&mut cols[0], "原始板厚 t", pick(|r| r.t), "mm", pal().text);
+                metric_box(&mut cols[1], "腐蚀余量 t_c", pick(|r| r.tc), "mm", pal().muted);
+                metric_box(&mut cols[2], "净板厚 t_net", pick(|r| r.tnet), "mm", pal().accent);
             });
             ui.add_space(10.0);
             if secondary_button(ui, "复制结果").clicked() {
@@ -650,7 +888,7 @@ impl App {
                     "净板厚 t_net = t − t_c；t ≤ 0 视为无效输入",
                     "净板厚可直接用作锚泊工况板单元厚度",
                 ] {
-                    ui.label(RichText::new(line).size(11.5).color(MUTED));
+                    ui.label(RichText::new(line).size(11.5).color(pal().muted));
                     ui.add_space(4.0);
                 }
             });
@@ -673,7 +911,7 @@ impl App {
                                     RichText::new(format!("t={:<3}", *v as i32))
                                         .size(11.0)
                                         .family(FontFamily::Monospace)
-                                        .color(MUTED),
+                                        .color(pal().muted),
                                 );
                                 ui.label(
                                     RichText::new(format!(
@@ -683,7 +921,7 @@ impl App {
                                     ))
                                     .size(11.0)
                                     .family(FontFamily::Monospace)
-                                    .color(TEXT),
+                                    .color(pal().text),
                                 );
                             });
                         }
@@ -717,7 +955,7 @@ impl App {
             ui.label(
                 RichText::new("Ae ≈ π/4 × de²；表中数值取自常用规格表，可直接用于螺栓截面校核。")
                     .size(11.5)
-                    .color(FAINT),
+                    .color(pal().faint),
             );
         });
     }
@@ -750,7 +988,7 @@ impl App {
                 ui.label(
                     RichText::new("腐蚀扣除方式（作用于 t1 / t2）")
                         .size(11.5)
-                        .color(FAINT),
+                        .color(pal().faint),
                 );
                 ui.add_space(2.0);
                 let modes = [
@@ -785,8 +1023,8 @@ impl App {
                 match res {
                     Some(r) => {
                         ui.columns(2, |c| {
-                            metric_box(&mut c[0], "bf（翼板宽度 W）", logic::fmt2(r.bf), "mm", TEXT);
-                            metric_box(&mut c[1], "H（hw + tf）", logic::fmt2(r.h), "mm", TEXT);
+                            metric_box(&mut c[0], "bf（翼板宽度 W）", logic::fmt2(r.bf), "mm", pal().text);
+                            metric_box(&mut c[1], "H（hw + tf）", logic::fmt2(r.h), "mm", pal().text);
                         });
                         ui.add_space(8.0);
                         let net = |v: Option<logic::PlateResult>, ori: f64| {
@@ -799,14 +1037,14 @@ impl App {
                                 &format!("t1 翼板厚度{}", suffix),
                                 net(tf_net, r.tf),
                                 "mm",
-                                ACCENT,
+                                pal().accent,
                             );
                             metric_box(
                                 &mut c[1],
                                 &format!("t2 腹板厚度{}", suffix),
                                 net(tw_net, r.tw),
                                 "mm",
-                                ACCENT,
+                                pal().accent,
                             );
                         });
                         ui.add_space(7.0);
@@ -824,7 +1062,7 @@ impl App {
                                 logic::fmt2(r.tw)
                             ),
                         };
-                        ui.label(RichText::new(cap).size(11.0).color(FAINT));
+                        ui.label(RichText::new(cap).size(11.0).color(pal().faint));
                         ui.add_space(3.0);
                         ui.label(
                             RichText::new(format!(
@@ -833,14 +1071,14 @@ impl App {
                                 r.alpha
                             ))
                             .size(12.0)
-                            .color(MUTED),
+                            .color(pal().muted),
                         );
                         if r.tf <= 0.0 || r.hw <= 0.0 {
                             ui.add_space(4.0);
                             ui.label(
                                 RichText::new("高度过小，等效翼板厚度非正，请核对规格")
                                     .size(11.5)
-                                    .color(ACCENT),
+                                    .color(pal().accent),
                             );
                         }
                         ui.add_space(8.0);
@@ -879,7 +1117,7 @@ impl App {
                         ui.label(
                             RichText::new("请输入有效的高度与腹板厚度")
                                 .size(12.5)
-                                .color(FAINT),
+                                .color(pal().faint),
                         );
                     }
                 }
@@ -898,13 +1136,13 @@ impl App {
                 ui.label(
                     RichText::new("H = hw + tf；α 为小规格球扁钢的翼板宽度扩大系数。")
                         .size(11.5)
-                        .color(FAINT),
+                        .color(pal().faint),
                 );
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(format!("t1 / t2 扣除规则：{}", corrosion_rule_short(mode)))
                         .size(11.0)
-                        .color(FAINT),
+                        .color(pal().faint),
                 );
             });
         });
@@ -967,12 +1205,12 @@ impl App {
                     let tab = &mut self.lines.tabs[mode];
                     ui.checkbox(
                         &mut tab.abs_y,
-                        RichText::new("输出 Y 取绝对值").size(13.0).color(TEXT),
+                        RichText::new("输出 Y 取绝对值").size(13.0).color(pal().text),
                     );
                     ui.label(
                         RichText::new("勾选后半宽统一为正向坐标，便于先建左舷再镜像")
                             .size(11.5)
-                            .color(FAINT),
+                            .color(pal().faint),
                     );
                 });
             }
@@ -991,16 +1229,16 @@ impl App {
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
-                    ui.label(RichText::new("原始坐标文本").size(14.5).color(TEXT));
+                    ui.label(RichText::new("原始坐标文本").size(14.5).color(pal().text));
                     ui.label(
                         RichText::new("每行一组 X= / Y=，表头、节点号等其他内容自动忽略")
                             .size(12.0)
-                            .color(MUTED),
+                            .color(pal().muted),
                     );
                 });
                 ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                     let link = ui.add(
-                        egui::Label::new(RichText::new("填充示例").size(12.0).color(ACCENT))
+                        egui::Label::new(RichText::new("填充示例").size(12.0).color(pal().accent))
                             .sense(Sense::click()),
                     );
                     if link.hovered() {
@@ -1035,9 +1273,9 @@ impl App {
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 // 分开成两个 label：靠全角空格凑间距在换字体后会挤在一起
-                ui.label(RichText::new("Ctrl+D 复制").size(11.5).color(FAINT));
+                ui.label(RichText::new("Ctrl+D 复制").size(11.5).color(pal().faint));
                 ui.add_space(16.0);
-                ui.label(RichText::new("Ctrl+Enter 转换").size(11.5).color(FAINT));
+                ui.label(RichText::new("Ctrl+Enter 转换").size(11.5).color(pal().faint));
             });
         });
 
@@ -1052,7 +1290,7 @@ impl App {
                 Some(
                     RichText::new(format!("共 {} 个点", count))
                         .size(12.0)
-                        .color(MUTED)
+                        .color(pal().muted)
                         .into(),
                 ),
             );
@@ -1193,7 +1431,7 @@ impl App {
             egui::Order::Foreground,
             egui::Id::new("dim"),
         ))
-        .rect_filled(screen, 0.0, Color32::from_black_alpha(40));
+        .rect_filled(screen, 0.0, pal().scrim);
 
         let mut close = false;
         egui::Window::new("dialog")
@@ -1205,21 +1443,25 @@ impl App {
             .frame(
                 egui::Frame::none()
                     .fill(pane_fill())
-                    .stroke(Stroke::new(1.0_f32, BORDER))
+                    .stroke(Stroke::new(1.0_f32, pal().border))
                     .rounding(Rounding::same(12.0))
                     .inner_margin(Margin::symmetric(22.0, 18.0))
                     .shadow(egui::epaint::Shadow {
                         offset: vec2(0.0, 6.0),
                         blur: 18.0,
                         spread: 0.0,
-                        color: Color32::from_black_alpha(30),
+                        color: if dark() {
+                            Color32::from_black_alpha(120)
+                        } else {
+                            Color32::from_black_alpha(30)
+                        },
                     }),
             )
             .show(ctx, |ui| {
                 ui.set_width(300.0);
-                ui.label(RichText::new(&title).size(15.0).color(TEXT));
+                ui.label(RichText::new(&title).size(15.0).color(pal().text));
                 ui.add_space(8.0);
-                ui.label(RichText::new(&message).size(13.5).color(TEXT));
+                ui.label(RichText::new(&message).size(13.5).color(pal().text));
                 ui.add_space(16.0);
                 ui.horizontal(|ui| {
                     ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
@@ -1244,11 +1486,20 @@ impl eframe::App for App {
         if mica() {
             [0.0, 0.0, 0.0, 0.0]
         } else {
-            BG.to_normalized_gamma_f32()
+            pal().bg.to_normalized_gamma_f32()
         }
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // 系统主题可能随时变（跟随系统模式），变了就重排配色
+        let want_dark = resolve_dark(ctx);
+        if want_dark != dark() {
+            DARK_UI.store(want_dark, Ordering::Relaxed);
+            mica_backdrop::set_dark(want_dark);
+            install_style(ctx);
+            ctx.request_repaint();
+        }
+
         // 首帧：窗口按 1.15 倍排好，若显示器可用区域不够就收一次，避免底边跑到屏幕外
         if !self.fitted {
             self.fitted = true;
@@ -1300,7 +1551,7 @@ impl eframe::App for App {
         egui::SidePanel::left("nav_sep")
             .exact_width(1.0)
             .resizable(false)
-            .frame(egui::Frame::none().fill(BORDER))
+            .frame(egui::Frame::none().fill(pal().border))
             .show(ctx, |_| {});
 
         egui::CentralPanel::default()
@@ -1322,9 +1573,9 @@ impl eframe::App for App {
                     st.spacing.scroll.bar_width = 9.0;
                     st.spacing.scroll.bar_inner_margin = 3.0;
                     st.spacing.scroll.bar_outer_margin = 2.0;
-                    st.visuals.widgets.inactive.bg_fill = SCROLL_HANDLE;
-                    st.visuals.widgets.hovered.bg_fill = SCROLL_HANDLE_HOVER;
-                    st.visuals.widgets.active.bg_fill = SCROLL_HANDLE_HOVER;
+                    st.visuals.widgets.inactive.bg_fill = pal().scroll_handle;
+                    st.visuals.widgets.hovered.bg_fill = pal().scroll_handle_hover;
+                    st.visuals.widgets.active.bg_fill = pal().scroll_handle_hover;
 
                     egui::ScrollArea::vertical()
                         .id_salt("page_scroll")
@@ -1472,109 +1723,31 @@ fn install_fonts(ctx: &egui::Context) {
     diag(&format!("ui: zoom={zoom}"));
 }
 
-fn install_style(ctx: &egui::Context) {
-    let mut style = (*ctx.style()).clone();
-    style.spacing.scroll.floating = false;
-
-    style.text_styles = [
-        (TextStyle::Heading, FontId::new(19.0, FontFamily::Proportional)),
-        (TextStyle::Body, FontId::new(14.0, FontFamily::Proportional)),
-        (TextStyle::Button, FontId::new(14.0, FontFamily::Proportional)),
-        (TextStyle::Small, FontId::new(12.0, FontFamily::Proportional)),
-        (TextStyle::Monospace, FontId::new(13.5, FontFamily::Monospace)),
-    ]
-    .into();
-
-    let mut v = egui::Visuals::light();
-    v.panel_fill = bg_fill();
-    v.window_fill = if mica() { Color32::TRANSPARENT } else { CARD };
-    v.extreme_bg_color = field_fill();
-    v.override_text_color = Some(TEXT);
-    v.selection.bg_fill = ACCENT_LIGHT;
-    v.selection.stroke = Stroke::new(1.0_f32, ACCENT);
-    v.widgets.noninteractive.bg_fill = card_fill();
-    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER);
-    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT);
-    v.widgets.inactive.bg_fill = field_fill();
-    v.widgets.inactive.weak_bg_fill = card_fill();
-    v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, FIELD_BORDER);
-    v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT);
-    v.widgets.hovered.bg_fill = ACCENT_LIGHT;
-    v.widgets.hovered.weak_bg_fill = ACCENT_LIGHT;
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, FIELD_BORDER_HOVER);
-    v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, TEXT);
-    v.widgets.active.bg_fill = ACCENT_LIGHT;
-    v.widgets.active.weak_bg_fill = ACCENT_LIGHT;
-    v.widgets.active.bg_stroke = Stroke::new(1.5_f32, ACCENT);
-    v.widgets.active.fg_stroke = Stroke::new(1.0_f32, TEXT);
-    v.widgets.open.bg_stroke = Stroke::new(1.0_f32, ACCENT);
-    v.window_rounding = Rounding::same(12.0);
-    style.visuals = v;
-
-    style.spacing.item_spacing = Vec2::new(10.0, 8.0);
-    style.spacing.button_padding = Vec2::new(14.0, 6.0);
-    ctx.set_style(style);
-}
-
-// ==================== 通用控件 ====================
-/// 螺栓规格：(公称直径 de, 螺距 p, 螺纹处有效直径, 有效面积 Ae)
-pub const BOLTS: [(f64, f64, f64, u32); 28] = [
-    (10.0, 1.5, 8.59, 58),
-    (12.0, 1.8, 10.36, 84),
-    (14.0, 2.0, 12.12, 115),
-    (16.0, 2.0, 14.12, 157),
-    (18.0, 2.5, 15.65, 192),
-    (20.0, 2.5, 17.65, 245),
-    (22.0, 2.5, 19.65, 303),
-    (24.0, 3.0, 21.19, 352),
-    (27.0, 3.0, 24.19, 459),
-    (30.0, 3.5, 26.72, 560),
-    (33.0, 3.5, 29.72, 693),
-    (36.0, 4.0, 32.25, 816),
-    (39.0, 4.0, 35.25, 975),
-    (42.0, 4.5, 37.78, 1120),
-    (45.0, 4.5, 40.78, 1305),
-    (48.0, 5.0, 43.31, 1472),
-    (52.0, 5.0, 47.31, 1757),
-    (56.0, 5.5, 50.84, 2029),
-    (60.0, 5.5, 54.84, 2361),
-    (64.0, 6.0, 58.37, 2675),
-    (68.0, 6.0, 62.37, 3054),
-    (72.0, 6.0, 66.37, 3458),
-    (76.0, 6.0, 70.37, 3887),
-    (80.0, 6.0, 74.37, 4342),
-    (85.0, 6.0, 79.37, 4945),
-    (90.0, 6.0, 84.37, 5588),
-    (95.0, 6.0, 89.37, 6270),
-    (100.0, 6.0, 94.37, 6991),
-];
-
-/// 单选胶囊：带圆点的互斥选项
 fn radio_chip(ui: &mut egui::Ui, label: &str, selected: bool) -> Response {
     let font = FontId::new(13.0, FontFamily::Proportional);
     let galley = ui
         .painter()
-        .layout_no_wrap(label.to_string(), font.clone(), TEXT);
+        .layout_no_wrap(label.to_string(), font.clone(), pal().text);
     let w = galley.size().x + 46.0;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 32.0), Sense::click());
     let hovered = resp.hovered();
 
     let (fill, stroke, fg) = if selected {
-        (ACCENT_LIGHT, Stroke::new(1.2_f32, ACCENT), ACCENT)
+        (pal().accent_light, Stroke::new(1.2_f32, pal().accent), pal().accent)
     } else if hovered {
-        (HOVER, Stroke::new(1.0_f32, ACCENT), MUTED)
+        (pal().hover, Stroke::new(1.0_f32, pal().accent), pal().muted)
     } else {
-        (card_fill(), Stroke::new(1.0_f32, BORDER), MUTED)
+        (card_fill(), Stroke::new(1.0_f32, pal().border), pal().muted)
     };
 
     let p = ui.painter();
     p.rect(rect, Rounding::same(16.0), fill, stroke);
     let c = pos2(rect.left() + 17.0, rect.center().y);
     if selected {
-        p.circle_filled(c, 5.0, ACCENT);
+        p.circle_filled(c, 5.0, pal().accent);
         p.circle_filled(c, 2.0, Color32::WHITE);
     } else {
-        p.circle_stroke(c, 5.0, Stroke::new(1.0_f32, BORDER));
+        p.circle_stroke(c, 5.0, Stroke::new(1.0_f32, pal().border));
     }
     p.text(
         pos2(rect.left() + 30.0, rect.center().y),
@@ -1632,12 +1805,12 @@ fn bolt_table(ui: &mut egui::Ui, start: usize, end: usize) {
             Align2::CENTER_CENTER,
             heads[i],
             hfont.clone(),
-            MUTED,
+            pal().muted,
         );
     }
 
     let font = FontId::new(12.5, FontFamily::Monospace);
-    let line_color = Color32::from_rgb(0xE8, 0xED, 0xF6);
+    let line_color = pal().border;
     for (r, b) in rows.iter().enumerate() {
         let y = rect.top() + hdr_h + row_h * r as f32;
         if r > 0 {
@@ -1652,28 +1825,28 @@ fn bolt_table(ui: &mut egui::Ui, start: usize, end: usize) {
             Align2::CENTER_CENTER,
             format!("{}", b.0 as i32),
             font.clone(),
-            TEXT,
+            pal().text,
         );
         p.text(
             pos2(xs[1], cy),
             Align2::CENTER_CENTER,
             format!("{:.1}", b.1),
             font.clone(),
-            MUTED,
+            pal().muted,
         );
         p.text(
             pos2(xs[2], cy),
             Align2::CENTER_CENTER,
             format!("{:.2}", b.2),
             font.clone(),
-            TEXT,
+            pal().text,
         );
         p.text(
             pos2(xs[3], cy),
             Align2::CENTER_CENTER,
             format!("{}", b.3),
             font.clone(),
-            TEXT,
+            pal().text,
         );
     }
 }
@@ -1681,7 +1854,7 @@ fn bolt_table(ui: &mut egui::Ui, start: usize, end: usize) {
 fn card(ui: &mut egui::Ui, pad: (f32, f32), add: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::none()
         .fill(card_fill())
-        .stroke(Stroke::new(1.0_f32, BORDER))
+        .stroke(Stroke::new(1.0_f32, pal().border))
         .rounding(Rounding::same(10.0))
         .inner_margin(Margin::symmetric(pad.0, pad.1))
         .show(ui, |ui| {
@@ -1698,9 +1871,9 @@ fn card_header(
 ) -> Response {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
-        ui.label(RichText::new(title).size(14.5).color(TEXT));
+        ui.label(RichText::new(title).size(14.5).color(pal().text));
         if let Some(hint) = hint {
-            ui.label(RichText::new(hint).size(12.0).color(MUTED));
+            ui.label(RichText::new(hint).size(12.0).color(pal().muted));
         }
         if let Some(right) = right {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1715,16 +1888,16 @@ fn tab_button(ui: &mut egui::Ui, text: &str, selected: bool) -> Response {
     let font = FontId::new(14.0, FontFamily::Proportional);
     let galley = ui
         .painter()
-        .layout_no_wrap(text.to_owned(), font.clone(), TEXT);
+        .layout_no_wrap(text.to_owned(), font.clone(), pal().text);
     let size = Vec2::new(galley.size().x + 44.0, 36.0);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
 
     let (fill, stroke, color) = if selected {
-        (card_fill(), Stroke::new(1.0_f32, BORDER), ACCENT)
+        (card_fill(), Stroke::new(1.0_f32, pal().border), pal().accent)
     } else if response.hovered() {
-        (HOVER, Stroke::NONE, TEXT)
+        (pal().hover, Stroke::NONE, pal().text)
     } else {
-        (Color32::TRANSPARENT, Stroke::NONE, MUTED)
+        (Color32::TRANSPARENT, Stroke::NONE, pal().muted)
     };
 
     if fill != Color32::TRANSPARENT {
@@ -1739,7 +1912,7 @@ fn tab_button(ui: &mut egui::Ui, text: &str, selected: bool) -> Response {
                 pos2(rect.center().x - 10.0, y),
                 pos2(rect.center().x + 10.0, y),
             ],
-            Stroke::new(2.0_f32, ACCENT),
+            Stroke::new(2.0_f32, pal().accent),
         );
     }
     if response.hovered() {
@@ -1748,18 +1921,67 @@ fn tab_button(ui: &mut egui::Ui, text: &str, selected: bool) -> Response {
     response
 }
 
+/// 主题三段切换：浅色 / 深色 / 跟随系统，返回被点中的模式
+fn theme_switch(ui: &mut egui::Ui, cur: ThemeMode) -> Option<ThemeMode> {
+    let segs = [
+        (ThemeMode::Light, "浅色", 1.0_f32),
+        (ThemeMode::Dark, "深色", 1.0_f32),
+        (ThemeMode::System, "跟随系统", 1.7_f32),
+    ];
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(182.0, 30.0), Sense::click());
+    let p = ui.painter();
+    p.rect(
+        rect,
+        Rounding::same(8.0),
+        field_fill(),
+        Stroke::new(1.0_f32, pal().field_border),
+    );
+    let total: f32 = segs.iter().map(|s| s.2).sum();
+    let inner = rect.width() - 6.0;
+    let mut x = rect.left() + 3.0;
+    let mut picked = None;
+    let pointer = ui.ctx().pointer_interact_pos();
+    for (mode, label, w) in segs {
+        let sw = inner * w / total;
+        let seg = Rect::from_min_size(pos2(x, rect.top() + 3.0), vec2(sw - 2.0, rect.height() - 6.0));
+        let on = mode == cur;
+        if on {
+            p.rect(seg, Rounding::same(6.0), pal().accent_light, Stroke::NONE);
+        }
+        p.text(
+            seg.center(),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::new(11.5, FontFamily::Proportional),
+            if on { pal().accent } else { pal().muted },
+        );
+        if resp.clicked() {
+            if let Some(pos) = pointer {
+                if seg.contains(pos) {
+                    picked = Some(mode);
+                }
+            }
+        }
+        x += sw;
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    picked
+}
+
 fn chip(ui: &mut egui::Ui, text: &str) -> bool {
     let galley = ui.painter().layout_no_wrap(
         text.to_owned(),
         FontId::new(12.0, FontFamily::Proportional),
-        TEXT,
+        pal().text,
     );
     let size = Vec2::new(galley.size().x + 20.0, 26.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let (fill, stroke, color) = if resp.hovered() {
-        (ACCENT_LIGHT, Stroke::new(1.0_f32, ACCENT), ACCENT)
+        (pal().accent_light, Stroke::new(1.0_f32, pal().accent), pal().accent)
     } else {
-        (field_fill(), Stroke::new(1.0_f32, FIELD_BORDER), MUTED)
+        (field_fill(), Stroke::new(1.0_f32, pal().field_border), pal().muted)
     };
     ui.painter().rect(rect, Rounding::same(7.0), fill, stroke);
     ui.painter().text(
@@ -1782,16 +2004,16 @@ fn flat_button(ui: &mut egui::Ui, text: &str, primary: bool) -> Response {
     let pressed = resp.is_pointer_button_down_on();
     let (fill, stroke, fg) = if primary {
         (
-            if hovered || pressed { ACCENT_DARK } else { ACCENT },
+            if hovered || pressed { pal().accent_dark } else { pal().accent },
             Stroke::NONE,
             Color32::WHITE,
         )
     } else if pressed {
-        (ACCENT_LIGHT, Stroke::new(1.0_f32, ACCENT), ACCENT_DARK)
+        (pal().accent_light, Stroke::new(1.0_f32, pal().accent), pal().accent_dark)
     } else if hovered {
-        (HOVER, Stroke::new(1.0_f32, ACCENT), ACCENT_DARK)
+        (pal().hover, Stroke::new(1.0_f32, pal().accent), pal().accent_dark)
     } else {
-        (card_fill(), Stroke::new(1.0_f32, BORDER), ACCENT)
+        (card_fill(), Stroke::new(1.0_f32, pal().border), pal().accent)
     };
 
     let p = ui.painter();
@@ -1819,14 +2041,14 @@ fn secondary_button(ui: &mut egui::Ui, text: &str) -> Response {
 
 fn labeled_field(ui: &mut egui::Ui, label: &str, value: &mut String) {
     ui.vertical(|ui| {
-        ui.label(RichText::new(label).size(12.0).color(MUTED));
+        ui.label(RichText::new(label).size(12.0).color(pal().muted));
         ui.add_space(4.0);
         let id = ui.make_persistent_id(("field", label));
         let focused = ui.memory(|m| m.has_focus(id));
         let stroke = if focused {
-            Stroke::new(1.5_f32, ACCENT)
+            Stroke::new(1.5_f32, pal().accent)
         } else {
-            Stroke::new(1.0_f32, FIELD_BORDER)
+            Stroke::new(1.0_f32, pal().field_border)
         };
         egui::Frame::none()
             .fill(field_fill())
@@ -1850,12 +2072,12 @@ fn labeled_field(ui: &mut egui::Ui, label: &str, value: &mut String) {
 fn metric_box(ui: &mut egui::Ui, label: &str, value: String, unit: &str, color: Color32) {
     egui::Frame::none()
         .fill(field_fill())
-        .stroke(Stroke::new(1.0_f32, BORDER))
+        .stroke(Stroke::new(1.0_f32, pal().border))
         .rounding(Rounding::same(9.0))
         .inner_margin(Margin::symmetric(12.0, 7.0))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new(label).size(11.5).color(MUTED));
+            ui.label(RichText::new(label).size(11.5).color(pal().muted));
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(value)
@@ -1864,7 +2086,7 @@ fn metric_box(ui: &mut egui::Ui, label: &str, value: String, unit: &str, color: 
                         .color(color),
                 );
                 ui.add_space(2.0);
-                ui.label(RichText::new(unit).size(11.5).color(FAINT));
+                ui.label(RichText::new(unit).size(11.5).color(pal().faint));
             });
         });
 }
@@ -1879,16 +2101,16 @@ fn formula_line(ui: &mut egui::Ui, sym: &str, expr: &str) {
                     RichText::new(sym)
                         .size(12.5)
                         .family(FontFamily::Monospace)
-                        .color(ACCENT),
+                        .color(pal().accent),
                 );
             },
         );
-        ui.label(RichText::new("=").size(12.5).color(FAINT));
+        ui.label(RichText::new("=").size(12.5).color(pal().faint));
         ui.label(
             RichText::new(expr)
                 .size(12.5)
                 .family(FontFamily::Monospace)
-                .color(TEXT),
+                .color(pal().text),
         );
     });
 }
@@ -1909,11 +2131,11 @@ fn text_area(
     let focused = ui.memory(|m| m.has_focus(id));
 
     let (fill, stroke) = if read_only {
-        (readonly_fill(), Stroke::new(1.0_f32, BORDER))
+        (readonly_fill(), Stroke::new(1.0_f32, pal().border))
     } else if focused {
-        (field_fill(), Stroke::new(1.5_f32, ACCENT))
+        (field_fill(), Stroke::new(1.5_f32, pal().accent))
     } else {
-        (field_fill(), Stroke::new(1.0_f32, FIELD_BORDER))
+        (field_fill(), Stroke::new(1.0_f32, pal().field_border))
     };
 
     egui::Frame::none()
@@ -1928,9 +2150,9 @@ fn text_area(
                 st.spacing.scroll.bar_width = 10.0;
                 st.spacing.scroll.bar_inner_margin = 4.0;
                 st.spacing.scroll.bar_outer_margin = 2.0;
-                st.visuals.widgets.inactive.bg_fill = SCROLL_HANDLE;
-                st.visuals.widgets.hovered.bg_fill = SCROLL_HANDLE_HOVER;
-                st.visuals.widgets.active.bg_fill = SCROLL_HANDLE_HOVER;
+                st.visuals.widgets.inactive.bg_fill = pal().scroll_handle;
+                st.visuals.widgets.hovered.bg_fill = pal().scroll_handle_hover;
+                st.visuals.widgets.active.bg_fill = pal().scroll_handle_hover;
 
                 egui::ScrollArea::vertical()
                     .id_salt(("scroll", salt))
@@ -1944,7 +2166,7 @@ fn text_area(
                             .desired_width(f32::INFINITY)
                             .desired_rows(2)
                             .margin(Margin::symmetric(10.0, 8.0))
-                            .hint_text(RichText::new(hint).size(13.0).color(FAINT));
+                            .hint_text(RichText::new(hint).size(13.0).color(pal().faint));
                         if read_only {
                             edit = edit.interactive(false);
                         }
@@ -1961,7 +2183,7 @@ fn stroke_of(size: f32) -> f32 {
 }
 
 fn draw_logo(p: &egui::Painter, rect: Rect) {
-    p.rect_filled(rect, Rounding::same(9.0), ACCENT);
+    p.rect_filled(rect, Rounding::same(9.0), pal().accent);
     let c = rect.center();
     let w = rect.width();
     let h = rect.height();
@@ -2144,14 +2366,14 @@ fn draw_force_diagram(ui: &mut egui::Ui, force: f64, angle: f64, valid: bool) {
             pos2(rect.left() + 12.0, origin.y),
             pos2(rect.right() - 12.0, origin.y),
         ],
-        Stroke::new(1.0_f32, BORDER),
+        Stroke::new(1.0_f32, pal().border),
     );
     p.line_segment(
         [
             pos2(origin.x, rect.top() + 12.0),
             pos2(origin.x, rect.bottom() - 12.0),
         ],
-        Stroke::new(1.0_f32, BORDER),
+        Stroke::new(1.0_f32, pal().border),
     );
 
     if !valid || force <= 0.0 {
@@ -2160,7 +2382,7 @@ fn draw_force_diagram(ui: &mut egui::Ui, force: f64, angle: f64, valid: bool) {
             Align2::CENTER_CENTER,
             "输入合力与角度后显示矢量图",
             FontId::new(12.5, FontFamily::Proportional),
-            FAINT,
+            pal().faint,
         );
         return;
     }
@@ -2180,20 +2402,20 @@ fn draw_force_diagram(ui: &mut egui::Ui, force: f64, angle: f64, valid: bool) {
     let x_end = pos2(tip.x, origin.y);
     let y_end = pos2(origin.x, tip.y);
 
-    dashed(&p, tip, x_end, Stroke::new(1.0_f32, FIELD_BORDER_HOVER));
-    dashed(&p, tip, y_end, Stroke::new(1.0_f32, FIELD_BORDER_HOVER));
+    dashed(&p, tip, x_end, Stroke::new(1.0_f32, pal().field_border_hover));
+    dashed(&p, tip, y_end, Stroke::new(1.0_f32, pal().field_border_hover));
 
-    p.line_segment([origin, x_end], Stroke::new(2.0_f32, ACCENT));
+    p.line_segment([origin, x_end], Stroke::new(2.0_f32, pal().accent));
     if (x_end - origin).length() > 6.0 {
-        arrow_head(&p, origin, x_end, 9.0, ACCENT);
+        arrow_head(&p, origin, x_end, 9.0, pal().accent);
     }
-    p.line_segment([origin, y_end], Stroke::new(2.0_f32, TEAL));
+    p.line_segment([origin, y_end], Stroke::new(2.0_f32, pal().teal));
     if (y_end - origin).length() > 6.0 {
-        arrow_head(&p, origin, y_end, 9.0, TEAL);
+        arrow_head(&p, origin, y_end, 9.0, pal().teal);
     }
 
-    p.line_segment([origin, tip], Stroke::new(2.4_f32, ACCENT_DARK));
-    arrow_head(&p, origin, tip, 11.0, ACCENT_DARK);
+    p.line_segment([origin, tip], Stroke::new(2.4_f32, pal().accent_dark));
+    arrow_head(&p, origin, tip, 11.0, pal().accent_dark);
 
     let rad = angle.to_radians();
     let r = 38.0;
@@ -2207,13 +2429,13 @@ fn draw_force_diagram(ui: &mut egui::Ui, force: f64, angle: f64, valid: bool) {
             )
         })
         .collect();
-    p.add(Shape::line(arc, Stroke::new(1.2_f32, FAINT)));
+    p.add(Shape::line(arc, Stroke::new(1.2_f32, pal().faint)));
     p.text(
         pos2(origin.x + r * 1.55, origin.y - 7.0),
         Align2::CENTER_BOTTOM,
         format!("θ = {}°", logic::fmt2(angle)),
         FontId::new(11.5, FontFamily::Proportional),
-        MUTED,
+        pal().muted,
     );
 
     if fx.abs() > 1e-9 {
@@ -2222,7 +2444,7 @@ fn draw_force_diagram(ui: &mut egui::Ui, force: f64, angle: f64, valid: bool) {
             Align2::CENTER_TOP,
             format!("Fx {}", logic::fmt2(fx)),
             FontId::new(11.5, FontFamily::Proportional),
-            ACCENT,
+            pal().accent,
         );
     }
     if fy.abs() > 1e-9 {
@@ -2231,7 +2453,7 @@ fn draw_force_diagram(ui: &mut egui::Ui, force: f64, angle: f64, valid: bool) {
             Align2::RIGHT_CENTER,
             format!("Fy {}", logic::fmt2(fy)),
             FontId::new(11.5, FontFamily::Proportional),
-            TEAL,
+            pal().teal,
         );
     }
     p.text(
@@ -2239,7 +2461,7 @@ fn draw_force_diagram(ui: &mut egui::Ui, force: f64, angle: f64, valid: bool) {
         Align2::LEFT_BOTTOM,
         format!("F {}", logic::fmt2(force)),
         FontId::new(11.5, FontFamily::Proportional),
-        ACCENT_DARK,
+        pal().accent_dark,
     );
 }
 
@@ -2257,7 +2479,7 @@ fn draw_bulb_diagram(ui: &mut egui::Ui, res: Option<logic::BulbResult>) {
             Align2::CENTER_CENTER,
             "输入规格后显示截面示意",
             FontId::new(12.5, FontFamily::Proportional),
-            FAINT,
+            pal().faint,
         );
         return;
     };
@@ -2276,7 +2498,7 @@ fn draw_bulb_diagram(ui: &mut egui::Ui, res: Option<logic::BulbResult>) {
             pos2(rect.left() + 16.0, base),
             pos2(rect.right() - 16.0, base),
         ],
-        Stroke::new(1.0_f32, BORDER),
+        Stroke::new(1.0_f32, pal().border),
     );
 
     // ---------- 左：球扁钢 ----------
@@ -2287,12 +2509,12 @@ fn draw_bulb_diagram(ui: &mut egui::Ui, res: Option<logic::BulbResult>) {
     let top = base - r.h_prime as f32 * k;
 
     let web = Rect::from_min_size(pos2(bulb_x, top), vec2(web_w, base - top));
-    p.rect_filled(web, Rounding::ZERO, ACCENT_LIGHT);
+    p.rect_filled(web, Rounding::ZERO, pal().accent_light);
     p.rect(
         web,
         Rounding::ZERO,
         Color32::TRANSPARENT,
-        Stroke::new(sw, ACCENT),
+        Stroke::new(sw, pal().accent),
     );
     let head = Rect::from_min_size(pos2(bulb_x, top), vec2(head_w, head_h));
     p.rect_filled(head, Rounding::same(head_h * 0.5), Color32::from_rgb(0xDD, 0xE7, 0xFF));
@@ -2300,7 +2522,7 @@ fn draw_bulb_diagram(ui: &mut egui::Ui, res: Option<logic::BulbResult>) {
         head,
         Rounding::same(head_h * 0.5),
         Color32::TRANSPARENT,
-        Stroke::new(sw, ACCENT),
+        Stroke::new(sw, pal().accent),
     );
 
     dim_v(
@@ -2309,7 +2531,7 @@ fn draw_bulb_diagram(ui: &mut egui::Ui, res: Option<logic::BulbResult>) {
         top,
         base,
         &format!("h'w {}", logic::fmt2(r.h_prime)),
-        MUTED,
+        pal().muted,
     );
     // t'w 底部
     p.line_segment(
@@ -2317,14 +2539,14 @@ fn draw_bulb_diagram(ui: &mut egui::Ui, res: Option<logic::BulbResult>) {
             pos2(bulb_x - 4.0, base + 9.0),
             pos2(bulb_x + web_w + 4.0, base + 9.0),
         ],
-        Stroke::new(1.0_f32, MUTED),
+        Stroke::new(1.0_f32, pal().muted),
     );
     p.text(
         pos2(bulb_x + web_w * 0.5, base + 11.0),
         Align2::CENTER_TOP,
         format!("t'w {}", logic::fmt2(r.t_prime)),
         font.clone(),
-        MUTED,
+        pal().muted,
     );
 
     // ---------- 右：等效角钢 ----------
@@ -2342,13 +2564,13 @@ fn draw_bulb_diagram(ui: &mut egui::Ui, res: Option<logic::BulbResult>) {
         aweb,
         Rounding::ZERO,
         Color32::TRANSPARENT,
-        Stroke::new(sw, TEAL),
+        Stroke::new(sw, pal().teal),
     );
     p.rect(
         afl,
         Rounding::ZERO,
         Color32::TRANSPARENT,
-        Stroke::new(sw, TEAL),
+        Stroke::new(sw, pal().teal),
     );
 
     // bf：翼板上方，标注引到左侧
@@ -2357,14 +2579,14 @@ fn draw_bulb_diagram(ui: &mut egui::Ui, res: Option<logic::BulbResult>) {
             pos2(ax - 4.0, a_top - 9.0),
             pos2(ax + fl_w + 4.0, a_top - 9.0),
         ],
-        Stroke::new(1.0_f32, TEAL),
+        Stroke::new(1.0_f32, pal().teal),
     );
     p.text(
         pos2(ax - 10.0, a_top - 9.0),
         Align2::RIGHT_CENTER,
         format!("bf {}", logic::fmt2(r.bf)),
         font.clone(),
-        TEAL,
+        pal().teal,
     );
     dim_v(
         &p,
@@ -2372,7 +2594,7 @@ fn draw_bulb_diagram(ui: &mut egui::Ui, res: Option<logic::BulbResult>) {
         a_top,
         a_top + fl_h,
         &format!("tf {}", logic::fmt2(r.tf)),
-        TEAL,
+        pal().teal,
     );
     dim_v(
         &p,
@@ -2380,21 +2602,21 @@ fn draw_bulb_diagram(ui: &mut egui::Ui, res: Option<logic::BulbResult>) {
         a_top + fl_h,
         base,
         &format!("hw {}", logic::fmt2(r.hw)),
-        TEAL,
+        pal().teal,
     );
     p.line_segment(
         [
             pos2(ax - 4.0, base + 9.0),
             pos2(ax + web_w + 4.0, base + 9.0),
         ],
-        Stroke::new(1.0_f32, TEAL),
+        Stroke::new(1.0_f32, pal().teal),
     );
     p.text(
         pos2(ax + web_w * 0.5, base + 11.0),
         Align2::CENTER_TOP,
         format!("tw {}", logic::fmt2(r.tw)),
         font,
-        TEAL,
+        pal().teal,
     );
 }
 
@@ -2512,6 +2734,7 @@ mod mica_backdrop {
     pub fn try_apply() -> bool {
         false
     }
+    pub fn set_dark(_dark: bool) {}
 }
 
 #[cfg(windows)]
@@ -2604,6 +2827,19 @@ mod mica_backdrop {
             search.fallback
         };
         if hwnd == 0 { None } else { Some(hwnd) }
+    }
+
+    /// 切换浅/深：深色下云母会变暗，标题栏文字由系统按此属性决定颜色
+    pub fn set_dark(dark: bool) {
+        if std::env::var_os("SHIPFEA_NO_MICA").is_some() {
+            return;
+        }
+        if let Some(hwnd) = find_window() {
+            unsafe {
+                let _ = set_u32(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, dark as u32);
+                let _ = set_u32(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_MAINWINDOW);
+            }
+        }
     }
 
     pub fn try_apply() -> bool {
