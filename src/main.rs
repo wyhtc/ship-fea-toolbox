@@ -78,7 +78,8 @@ fn readonly_fill() -> Color32 {
 // ==================== 嵌入资源 ====================
 const APP_ICON_RGBA: &[u8] = include_bytes!("../assets/icon_256.rgba");
 const APP_ICON_SIZE: u32 = 256;
-const CJK_FONT: &[u8] = include_bytes!("../assets/font_subset.otf");
+/// 界面默认字体：阿里巴巴普惠体 3.0 55 Regular 的子集（只含界面用字，约 120 KB）
+const UI_FONT: &[u8] = include_bytes!("../assets/font_puhui.ttf");
 
 // ==================== 页面 ====================
 const PAGES: [&str; 5] = [
@@ -1024,11 +1025,10 @@ impl App {
                 do_clear = true;
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(
-                    RichText::new("Ctrl+Enter 转换　　Ctrl+D 复制")
-                        .size(11.5)
-                        .color(FAINT),
-                );
+                // 分开成两个 label：靠全角空格凑间距在换字体后会挤在一起
+                ui.label(RichText::new("Ctrl+D 复制").size(11.5).color(FAINT));
+                ui.add_space(16.0);
+                ui.label(RichText::new("Ctrl+Enter 转换").size(11.5).color(FAINT));
             });
         });
 
@@ -1356,19 +1356,25 @@ fn load_font_file(path: &str, index: u32) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-/// 探测系统字体：`SHIPFEA_FONT=路径[#face索引]` 优先，其次按平台候选表。
-fn pick_system_font() -> Option<(String, Vec<u8>, u32)> {
-    if let Some(spec) = std::env::var_os("SHIPFEA_FONT") {
-        let spec = spec.to_string_lossy().to_string();
-        let (path, index) = match spec.rsplit_once('#') {
-            Some((p, i)) => (p.to_string(), i.parse::<u32>().unwrap_or(0)),
-            None => (spec, 0),
-        };
-        if let Some(bytes) = load_font_file(&path, index) {
-            return Some((path, bytes, index));
+/// `SHIPFEA_FONT=路径[#face索引]` 指定的字体，优先级最高
+fn pick_env_font() -> Option<(String, Vec<u8>, u32)> {
+    let spec = std::env::var_os("SHIPFEA_FONT")?;
+    let spec = spec.to_string_lossy().to_string();
+    let (path, index) = match spec.rsplit_once('#') {
+        Some((p, i)) => (p.to_string(), i.parse::<u32>().unwrap_or(0)),
+        None => (spec, 0),
+    };
+    match load_font_file(&path, index) {
+        Some(bytes) => Some((path, bytes, index)),
+        None => {
+            diag(&format!("font: 指定的字体不可用，已忽略 -> {path}"));
+            None
         }
-        diag(&format!("font: 指定的系统字体不可用 -> {path}"));
     }
+}
+
+/// 系统自带的中文字体，作为子集缺字时的补字来源
+fn pick_system_font() -> Option<(String, Vec<u8>, u32)> {
     for c in font_candidates() {
         if let Some(bytes) = load_font_file(c.path, c.index) {
             return Some((c.path.to_string(), bytes, c.index));
@@ -1379,35 +1385,66 @@ fn pick_system_font() -> Option<(String, Vec<u8>, u32)> {
 
 fn install_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
-    // 1) 系统字体优先：字形跟系统里别的程序一致，也不受内嵌子集字数限制
-    let mut used = "内嵌子集".to_string();
+    let mut order: Vec<String> = Vec::new();
+
+    // 1) 内嵌的阿里巴巴普惠体子集：界面观感统一，不随系统字体版本变化
+    fonts.font_data.insert(
+        "puhui".to_owned(),
+        egui::FontData::from_static(UI_FONT).into(),
+    );
+    order.push("puhui".to_owned());
+
+    // 2) SHIPFEA_FONT 指定的字体：用户想换字体时排最前
+    let mut env_font = None;
+    if let Some((path, bytes, index)) = pick_env_font() {
+        let mut data = egui::FontData::from_owned(bytes);
+        data.index = index;
+        fonts.font_data.insert("custom".to_owned(), data.into());
+        order.insert(0, "custom".to_owned());
+        env_font = Some(format!("{path}#{index}"));
+    }
+
+    // 3) 系统自带中文字体：补内嵌子集里没有的生僻字
+    let mut sys_font = None;
     if let Some((path, bytes, index)) = pick_system_font() {
         let mut data = egui::FontData::from_owned(bytes);
         data.index = index;
-        fonts.font_data.insert("ui".to_owned(), data.into());
-        if let Some(list) = fonts.families.get_mut(&FontFamily::Proportional) {
-            list.insert(0, "ui".to_owned());
-        }
-        if let Some(list) = fonts.families.get_mut(&FontFamily::Monospace) {
-            list.push("ui".to_owned());
-        }
-        used = format!("{path}#{index}");
+        fonts.font_data.insert("sys".to_owned(), data.into());
+        order.push("sys".to_owned());
+        sys_font = Some(format!("{path}#{index}"));
     }
-    // 2) 内嵌子集兜底：系统字体一个都找不到时中文仍有字形
-    fonts.font_data.insert(
-        "cjk".to_owned(),
-        egui::FontData::from_static(CJK_FONT).into(),
-    );
-    let cjk_at = if used == "内嵌子集" { 0 } else { 1 };
+
     if let Some(list) = fonts.families.get_mut(&FontFamily::Proportional) {
-        let at = cjk_at.min(list.len());
-        list.insert(at, "cjk".to_owned());
+        for (i, name) in order.iter().enumerate() {
+            list.insert(i.min(list.len()), name.clone());
+        }
     }
     if let Some(list) = fonts.families.get_mut(&FontFamily::Monospace) {
-        list.push("cjk".to_owned());
+        // 等宽部分仍用 egui 自带的 Hack，中文按同样的顺序回落
+        let mut at = 1.min(list.len());
+        for name in &order {
+            list.insert(at.min(list.len()), name.clone());
+            at += 1;
+        }
     }
     ctx.set_fonts(fonts);
-    diag(&format!("font: {used}"));
+
+    // 可选整体放大：字形按更多像素渲染，边缘更干净（代价是界面元素一并变大）
+    let mut zoom = String::new();
+    if let Some(z) = std::env::var_os("SHIPFEA_ZOOM") {
+        if let Ok(z) = z.to_string_lossy().trim().parse::<f32>() {
+            if (0.5..=3.0).contains(&z) {
+                ctx.set_zoom_factor(z);
+                zoom = format!("，zoom={z}");
+            }
+        }
+    }
+    diag(&format!(
+        "font: 普惠体子集{}，系统补字={}，用户指定={}{zoom}",
+        if order.first().map(|s| s == "custom").unwrap_or(false) { "(被替换)" } else { "" },
+        sys_font.as_deref().unwrap_or("无"),
+        env_font.as_deref().unwrap_or("无"),
+    ));
 }
 
 fn install_style(ctx: &egui::Context) {

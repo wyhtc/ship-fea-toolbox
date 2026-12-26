@@ -1,4 +1,4 @@
-# 船舶有限元工具箱 v1.0.8（test 分支）
+# 船舶有限元工具箱 v1.0.9（test 分支）
 
 把日常做锚系泊 / 舵系 / 基座结构校核时零散用到的几个小工具合并成了一个 Windows 程序，Rust + egui 原生实现，单文件、不联网、不写注册表。
 
@@ -80,18 +80,19 @@ H  = hw + tf
 
 ## 字体
 
-优先调用系统字体，字形与系统里其他程序一致：
+界面默认用内嵌的**阿里巴巴普惠体 3.0 子集**（约 120 KB，只含界面用字），保证各版本 Windows 观感一致；缺字自动用系统字体补：
 
-- Windows 依次探测 `C:\Windows\Fonts\msyh.ttc`（微软雅黑）、`msyh.ttf`（老版雅黑）、`Deng.ttf`（等线，Win10+）、`simhei.ttf`（黑体）、`simsun.ttc`（宋体）
-- 其他系统依次探测 Noto Sans CJK（简体 face）、文泉驿微米黑/正黑、AR PL UMing
-- 环境变量 `SHIPFEA_FONT=路径[#face索引]` 可指定任意 ttf/ttc，例如 `SHIPFEA_FONT=D:\fonts\SourceHanSansSC-Regular.otf`
-- 一个系统字体都没有时，退回程序内嵌的 Noto Sans CJK 子集（只含界面用字），保证仍能显示中文
-- 加载前会先用 ab_glyph 解析一遍，解析失败自动跳过下一个候选，不会因为坏字体启动崩溃
+- 顺序：`SHIPFEA_FONT` 指定字体 → 内嵌普惠体 → 系统字体（微软雅黑 / 等线 / 黑体 / 宋体）→ egui 自带字体
+- 换字体：`SHIPFEA_FONT=D:\Windows\Fonts\Deng.ttf`，`.ttc` 用 `路径#face索引`
+- 放大界面、让字更锐（近似改善 ClearType 缺失）：`SHIPFEA_ZOOM=1.25`
+- 加载前用 ab_glyph 解析校验，坏字体自动跳过，不会启动崩溃
+
+详见 `docs/FONT.md`（含 ClearType 为何不可用的说明与字体授权）。
 
 ## 文件
 
 ```
-船舶有限元工具箱_v1.0.8.exe   直接双击运行，无需安装、无运行库依赖
+船舶有限元工具箱_v1.0.9.exe   直接双击运行，无需安装、无运行库依赖
 src/main.rs                   界面与绘制
 src/logic.rs                  五个模块的纯计算逻辑 + 单元测试
 assets/                       字体子集、应用图标
