@@ -34,21 +34,26 @@ dwmapi 走手写 FFI（不引 `windows-sys`），因为主线用的是 rustc 1.7
   所有填色回到不透明值。
 - 系统「透明效果」关闭：不启用（读 `HKCU\...\Themes\Personalize\EnableTransparency`）。
 - 想强制关掉云母看对照：设环境变量 `SHIPFEA_NO_MICA=1`。
-- 想换实现做对照：`SHIPFEA_MICA_MODE=1|2|3`
-  - `1`（默认）关玻璃 + 扩边框 + backdrop
-  - `2` 只关玻璃 + backdrop，不扩边框
-  - `3` 老做法：什么都不动，只设 backdrop
+- 换实现做对照：运行中按 **F10** 依次切换 6 档（状态栏会显示「背景模式 N · 半透明/不透明」），
+  也可以启动前设 `SHIPFEA_MICA_MODE=N` 指定起始档：
+
+  | 模式 | 做法 | 说明 |
+  | --- | --- | --- |
+  | 1 | 关玻璃 + 扩边框 + Mica | 默认，理论正解 |
+  | 2 | 关玻璃 + 不扩边框 + Mica | 云母只会出现在标题栏 |
+  | 3 | 玻璃全区域 + Mica | winit 原样玻璃 + 云母 |
+  | 4 | 关玻璃 + 扩边框 + Acrylic | DWMSBT_TRANSIENTWINDOW |
+  | 5 | 扩边框 + SetWindowCompositionAttribute 亚克力 | 不依赖 system backdrop，Win10 也能用 |
+  | 6 | 全关 | 不透明对照 |
 
 ## 诊断日志怎么看
 
 启动日志（`ship_fea_toolbox_run.log`）里几行是关键：
 
 ```
-gl: ALPHA_BITS=8（云母需要 > 0）          ← 0 或 16 以外的话，客户区没有 alpha，透不出来
+gl: 窗口帧缓冲 ALPHA_BITS=8（云母需要 > 0）  ← 为 0 时客户区没有 alpha，任何背景材质都透不出来
 mica: 系统 build=22631，模式=1，透明效果=Some(1)
-mica: 关闭 blur-behind（winit 的透明玻璃）-> hr=0
-mica: 扩展边框到整个客户区 -> hr=0
-mica: DwmSetWindowAttribute(38, Mica) -> true，读回 Some(2)
+mica: 模式 1 应用完成，backdrop 读回 Some(2)，需透出=true
 ```
 
 ## 已知坑一：调用成功 ≠ 画出来了
