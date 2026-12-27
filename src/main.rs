@@ -728,6 +728,12 @@ impl App {
                         if let Some(m) = theme_switch(ui, theme_mode()) {
                             apply_theme_mode(ctx, m);
                             save_theme(m);
+                            let name = match m {
+                                ThemeMode::Light => "浅色",
+                                ThemeMode::Dark => "深色",
+                                ThemeMode::System => "跟随系统",
+                            };
+                            self.set_status(format!("主题：{name}"), Tone::Ok);
                         }
                     });
                     ui.add_space(12.0);
@@ -1656,7 +1662,7 @@ impl eframe::App for App {
             let m = mica_backdrop::current_mode();
             diag(&format!("mica: 手动切到模式 {m}，透出={on}"));
             self.set_status(
-                format!("背景模式 {m}/6 · {}", if on { "半透明" } else { "不透明" }),
+                format!("背景模式 {m} · {}", if on { "半透明" } else { "不透明" }),
                 Tone::Ok,
             );
             ctx.request_repaint();
@@ -3130,7 +3136,12 @@ mod mica_backdrop {
     const ACCENT_ENABLE_ACRYLICBLURBEHIND: u32 = 4;
 
     /// 当前模式（1..6），默认 1
-    static MODE: AtomicU32 = AtomicU32::new(1);
+    /// 用户实测后保留的 4 档：6 不透明（默认、浅色下最适合阅读）、
+    /// 1 Mica、3 系统 Acrylic、5 未文档化亚克力深色效果明显。
+    /// 2 与 1 表现接近、4 影响阅读，已移出循环。
+    const ORDER: [u32; 4] = [6, 1, 3, 5];
+    /// 默认 6：不透明窗口，兼容性最好
+    static MODE: AtomicU32 = AtomicU32::new(6);
     /// 起始模式只定一次：之前 try_apply 每次都把 MODE 写回 1，
     /// 导致 F10 循环永远在 1→2→1→2 之间打转（看起来"只有两个模式"）。
     static MODE_INITED: AtomicBool = AtomicBool::new(false);
@@ -3333,22 +3344,10 @@ mod mica_backdrop {
                 backdrop = set_backdrop(hwnd, DWMSBT_MAINWINDOW);
                 true
             }
-            // 2：同上但不做玻璃合成（对照：验证 blur-behind 是不是必需）
-            2 => {
-                hr_blur = blur(hwnd, false);
-                hr_extend = extend(hwnd, true);
-                backdrop = set_backdrop(hwnd, DWMSBT_MAINWINDOW);
-                true
-            }
             // 3：Acrylic 亚克力（透明类型 3），同样扩边框
             3 => {
                 hr_extend = extend(hwnd, true);
                 backdrop = set_backdrop(hwnd, DWMSBT_TRANSIENTWINDOW);
-                true
-            }
-            // 4：只有玻璃合成、不设 backdrop（对照：能透出后面窗口内容就说明 alpha 链路通）
-            4 => {
-                hr_extend = extend(hwnd, true);
                 true
             }
             // 5：SetWindowCompositionAttribute 亚克力（未文档化接口）
@@ -3357,7 +3356,7 @@ mod mica_backdrop {
                 accent(hwnd, ACCENT_ENABLE_ACRYLICBLURBEHIND, dark);
                 true
             }
-            // 6：全关对照
+            // 6（默认）：不透明，浅色下最清晰
             _ => {
                 hr_blur = blur(hwnd, false);
                 false
@@ -3372,12 +3371,19 @@ mod mica_backdrop {
     }
 
     pub fn current_mode() -> u32 {
-        MODE.load(Ordering::Relaxed)
+        let m = MODE.load(Ordering::Relaxed);
+        if ORDER.contains(&m) {
+            m
+        } else {
+            ORDER[0]
+        }
     }
 
     /// 切到下一档（1→2→…→6→1），返回新模式
     pub fn cycle_mode() -> u32 {
-        let next = current_mode() % 6 + 1;
+        let cur = current_mode();
+        let idx = ORDER.iter().position(|&m| m == cur).unwrap_or(0);
+        let next = ORDER[(idx + 1) % ORDER.len()];
         MODE.store(next, Ordering::Relaxed);
         next
     }
@@ -3474,9 +3480,10 @@ mod mica_backdrop {
         }
         // 起始模式只在第一次调用时确定，之后由 F10 / 环境变量自行维护
         if !MODE_INITED.swap(true, Ordering::Relaxed) {
+            MODE.store(ORDER[0], Ordering::Relaxed);
             if let Ok(v) = std::env::var("SHIPFEA_MICA_MODE") {
                 if let Ok(m) = v.trim().parse::<u32>() {
-                    if (1..=6).contains(&m) {
+                    if ORDER.contains(&m) {
                         MODE.store(m, Ordering::Relaxed);
                     }
                 }
@@ -3497,7 +3504,7 @@ mod mica_backdrop {
             TRANSLUCENT.store(false, Ordering::Relaxed);
             return false;
         }
-        if tray == Some(0) && current_mode() <= 3 {
+        if tray == Some(0) && matches!(current_mode(), 1 | 3 | 5) {
             if verbose {
                 super::diag("mica: 系统「透明效果」已关闭，Mica 不会绘制，按不透明处理");
             }

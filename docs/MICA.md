@@ -38,20 +38,19 @@ dwmapi 走手写 FFI（不引 `windows-sys`），因为主线用的是 rustc 1.7
   所有填色回到不透明值。
 - 系统「透明效果」关闭：不启用（读 `HKCU\...\Themes\Personalize\EnableTransparency`）。
 - 想强制关掉云母看对照：设环境变量 `SHIPFEA_NO_MICA=1`。
-- 换实现做对照：运行中按 **F10** 依次切换 6 档（状态栏会显示「背景模式 N · 半透明/不透明」），
+- 切换背景材质：运行中按 **F10** 在 4 档之间循环（状态栏左下角显示「背景模式 N · 半透明/不透明」），
   也可以启动前设 `SHIPFEA_MICA_MODE=N` 指定起始档：
 
   | 模式 | 做法 | 说明 |
   | --- | --- | --- |
-  | 1 | 玻璃合成 + 扩边框 + Mica | 默认，三者齐备 |
-  | 2 | 不玻璃合成 + 扩边框 + Mica | 对照：验证 blur-behind 是否必需 |
-  | 3 | 玻璃合成 + 扩边框 + Acrylic | DWMSBT_TRANSIENTWINDOW |
-  | 4 | 只有玻璃合成 + 扩边框，不设 backdrop | 对照：能透出后面窗口内容说明 alpha 链路通 |
-  | 5 | 玻璃合成 + 扩边框 + SetWindowCompositionAttribute 亚克力 | 不依赖 system backdrop，Win10 也能用 |
-  | 6 | 全关（不玻璃合成、不扩边框、无 backdrop） | 不透明对照 |
+  | 6 | 全关（不玻璃合成、不扩边框、无 backdrop） | **默认**。不透明窗口，浅色主题下最适合阅读 |
+  | 1 | 玻璃合成 + 扩边框 + Mica | Win11 云母，深色下浅淡透出壁纸色调 |
+  | 3 | 玻璃合成 + 扩边框 + Acrylic | `DWMSBT_TRANSIENTWINDOW`，深色下效果明显 |
+  | 5 | 玻璃合成 + 扩边框 + SetWindowCompositionAttribute 亚克力 | 不走 system backdrop，深色下同样有效 |
 
-  判断顺序：先看模式 4 能不能透出后面的窗口内容——能，说明 alpha 链路是通的，问题在 backdrop；
-  不能，说明 `gl: 窗口帧缓冲 ALPHA_BITS=` 大概是 0，先解决 alpha 位。
+  已移除的两档：模式 2（不做玻璃合成 + Mica，实测与 1 表现接近）、模式 4（只做玻璃合成，
+  透出后面窗口内容，影响阅读）。两者曾用于验证 alpha 链路，结论已取得：本机 blur-behind
+  调用成功、客户区 alpha 生效，Mica/Acrylic 能被 DWM 采纳。
 
 ## 诊断日志怎么看
 
