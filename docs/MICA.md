@@ -2,6 +2,20 @@
 
 > 状态：v1.0.24 起采用「玻璃合成 + 扩边框 + Mica」路线。此前 v1.0.17–v1.0.23 关掉玻璃合成的判断是错的。
 
+## 根因（v1.0.32）：GL 上下文根本没申请 alpha 位
+
+DWM 的逐像素合成要求窗口帧缓冲存在 alpha 通道。eframe 0.29 的 glow 后端在创建 WGL 上下文时
+只设了 `with_transparency(true)`，**没有设 `with_alpha_size`**，glutin 于是按
+`cColorBits = 24 / cAlphaBits = 0` 调 `ChoosePixelFormat`，拿到的 24 位 pixel format 没有
+alpha，`glGetIntegerv(GL_ALPHA_BITS)` 返回 **0**。所有着色器写入的 alpha 被驱动直接丢弃，
+客户区永远按不透明合成——backdrop 设成几档都只是画在窗口后面，用户看到的就是"浅色白底、
+深色也只是一块深色底"。
+
+修法：把 eframe 0.29.1 源码 vendor 到 `vendor/eframe`，在 `glow_integration.rs` 的
+config template 上加 `.with_alpha_size(8)`，`Cargo.toml` 用
+`[patch.crates-io] eframe = { path = "vendor/eframe" }` 指向它。Linux 侧实测该行由
+`ALPHA_BITS=0` 变为 `ALPHA_BITS=8`。
+
 ## 做法
 
 Windows 11 的云母是 DWM 自己画的窗口背景，程序不能伪造，只能「把客户区让出来」。四步：
@@ -69,7 +83,7 @@ gl: 窗口帧缓冲 ALPHA_BITS=8（云母需要 > 0）
 
 - **关掉了** `DwmEnableBlurBehindWindow`（winit 的透明）→ DWM 不按 alpha 合成，见上面第 1 步。
 - 系统「透明效果」关掉 → 属性照样是 2，但 DWM 不画材质。
-- 客户区 GL 帧缓冲没有 alpha 位（`gl: 窗口帧缓冲 ALPHA_BITS=0`）。
+- 客户区 GL 帧缓冲没有 alpha 位（`gl: 窗口帧缓冲 ALPHA_BITS=0`）——v1.0.32 之前的版本都踩在这条上，见上面的根因。
 - 远程桌面会话、部分老显卡驱动。
 
 症状都是「窗口没有材质、后面的内容清楚透出来或干脆一片白」，很容易误判成代码没生效。

@@ -1,6 +1,6 @@
 [package]
 name = "ship_fea_toolbox"
-version = "1.0.31"
+version = "1.0.32"
 edition = "2021"
 rust-version = "1.77"
 description = "船舶有限元工具箱（Rust 原生版）"
@@ -35,3 +35,8 @@ panic = "abort"
 [features]
 # 控制台诊断版：cargo build --release --features console
 console = []
+
+# eframe 0.29 创建 GL 上下文时不请求 alpha（cAlphaBits=0），WGL 只能拿到 24 位无 alpha 的 pixel format，
+# DWM 拿不到逐像素 alpha，Mica/Acrylic 永远被客户区盖住。vendor/eframe 里加了 .with_alpha_size(8)。
+[patch.crates-io]
+eframe = { path = "vendor/eframe" }
