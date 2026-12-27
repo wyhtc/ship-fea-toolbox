@@ -1,10 +1,10 @@
-# 船舶有限元工具箱 v1.0.22
+# 船舶有限元工具箱 v1.0.23
 
 把日常做锚系泊 / 舵系 / 基座结构校核时零散用到的几个小工具合并成了一个 Windows 程序，Rust + egui 原生实现，单文件、不联网、不写注册表。
 
 ## 下载
 
-预编译 Windows 单文件：[Releases](https://github.com/wyhtc/ship-fea-toolbox/releases) → `ship-fea-toolbox-v1.0.22-windows-x64.exe`（文件名带版本号，便于区分在用版本）。
+预编译 Windows 单文件：[Releases](https://github.com/wyhtc/ship-fea-toolbox/releases) → `ship-fea-toolbox-v1.0.23-windows-x64.exe`（文件名带版本号，便于区分在用版本）。
 
 支持 Windows 7 SP1 / 8.1 / 10 / 11（x64）。Win7 兼容构建用 rustc 1.77.2 + 静态 CRT，导入表只依赖 Win7 自带 DLL，细节见 [docs/WIN7.md](docs/WIN7.md)。
 
@@ -82,9 +82,9 @@ H  = hw + tf
 
 ## 字体
 
-界面默认用内嵌的**阿里巴巴普惠体 3.0 子集**（约 120 KB，只含界面用字），保证各版本 Windows 观感一致；缺字自动用系统字体补：
+界面默认用内嵌的**思源黑体 CN Medium 子集**（约 152 KB，只含界面用字），保证各版本 Windows 观感一致；缺字自动用系统字体补：
 
-- 顺序：`SHIPFEA_FONT` 指定字体 → 内嵌普惠体 → 系统字体（微软雅黑 / 等线 / 黑体 / 宋体）→ egui 自带字体
+- 顺序：`SHIPFEA_FONT` 指定字体 → 内嵌子集 → 系统字体（微软雅黑 / 等线 / 黑体 / 宋体）→ egui 自带字体
 - 换字体：`SHIPFEA_FONT=D:\Windows\Fonts\Deng.ttf`，`.ttc` 用 `路径#face索引`
 - 界面默认按 1.15 倍排（正文视觉约 16 px），窗口 1270×934，小屏首帧自动收窄
 - 缩放可调：`SHIPFEA_ZOOM=1.25`（更大）/ `1.0`（回到原比例）
@@ -95,7 +95,7 @@ H  = hw + tf
 ## 文件
 
 ```
-船舶有限元工具箱_v1.0.22.exe   直接双击运行，无需安装、无运行库依赖
+船舶有限元工具箱_v1.0.23.exe   直接双击运行，无需安装、无运行库依赖
 src/main.rs                   界面与绘制
 src/logic.rs                  五个模块的纯计算逻辑 + 单元测试
 assets/                       字体子集、应用图标
@@ -120,4 +120,10 @@ Windows 构建时 `build.rs` 用 `windres`（msvc 目标加 `--target pe-x86-64`
 
 > 构建工具链注意：`x86_64-pc-windows-gnu`（mingw）产出的 exe 在本机（Win11 + 加密客户端环境）双击无反应；改用 MSVC 目标 + `+crt-static` 后正常。对比两个产物的差别：gnu 版没有 `.reloc` 段但带 `DYNAMIC_BASE / HIGH_ENTROPY_VA`，且依赖 `msvcrt.dll`；msvc 静态版带 `.reloc`、不依赖任何 CRT DLL，导入表只剩系统 DLL。
 
-> 字体说明：界面字体是 Noto Sans CJK 的子集（约 220 KB，内嵌进 exe）。改动界面文案后如果出现方框（缺字），需要用 `src/main.rs`、`src/logic.rs`、`app.rc`、本文件的全部字符重新生成子集，注意保留全角空格与全角标点。
+> 字体说明：界面字体是思源黑体 CN Medium 的子集（约 152 KB，内嵌进 exe）。改动界面文案后如果出现方框（缺字），需要用 `src/main.rs`、`src/logic.rs`、`app.rc`、本文件的全部字符重新生成子集，注意保留全角空格与全角标点。
+
+## 许可
+
+- **代码**：MIT，全文见 [`LICENSE`](LICENSE)
+- **内嵌字体**：SIL Open Font License 1.1。界面字体是思源黑体（Source Han Sans CN Medium 2.005）的子集，按 OFL 第 3 条已重命名为 `ShipFEA Sans`（不再使用保留名 `Source`），仍未改动字形，仅做子集裁剪；许可全文与修改说明见 [`assets/OFL.txt`](assets/OFL.txt)
+- 字体允许随本软件一起分发与修改，但不允许将字体文件单独出售；本仓库只在 exe 内嵌子集中使用

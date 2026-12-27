@@ -391,8 +391,10 @@ const ZOOM_DEFAULT: f32 = 1.15;
 /// 按 1.15 倍排好的初始窗口尺寸（逻辑点），小屏会在首帧自动收窄
 const WINDOW_SIZE: [f32; 2] = [1270.0, 934.0];
 
-/// 界面默认字体：阿里巴巴普惠体 3.0 55 Regular 的子集（只含界面用字，约 120 KB）
-const UI_FONT: &[u8] = include_bytes!("../assets/font_puhui.ttf");
+/// 界面默认字体：思源黑体（Source Han Sans CN Medium 2.005）的子集，
+/// 只含界面用字（约 152 KB）。按 SIL OFL 1.1 修改：已重命名（不再带保留名 Source），
+/// 许可证全文见 assets/OFL.txt。
+const UI_FONT: &[u8] = include_bytes!("../assets/font_shipfea.otf");
 
 // ==================== 页面 ====================
 const PAGES: [&str; 5] = [
@@ -1850,12 +1852,12 @@ fn install_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     let mut order: Vec<String> = Vec::new();
 
-    // 1) 内嵌的阿里巴巴普惠体子集：界面观感统一，不随系统字体版本变化
+    // 1) 内嵌的思源黑体子集：界面观感统一，不随系统字体版本变化
     fonts.font_data.insert(
-        "puhui".to_owned(),
+        "shipfea".to_owned(),
         egui::FontData::from_static(UI_FONT).into(),
     );
-    order.push("puhui".to_owned());
+    order.push("shipfea".to_owned());
 
     // 2) SHIPFEA_FONT 指定的字体：用户想换字体时排最前
     let mut env_font = None;
@@ -1903,7 +1905,7 @@ fn install_fonts(ctx: &egui::Context) {
     }
     ctx.set_zoom_factor(zoom);
     diag(&format!(
-        "font: 普惠体子集{}，系统补字={}，用户指定={}",
+        "font: 思源黑体子集{}，系统补字={}，用户指定={}",
         if order.first().map(|s| s == "custom").unwrap_or(false) { "(被替换)" } else { "" },
         sys_font.as_deref().unwrap_or("无"),
         env_font.as_deref().unwrap_or("无"),
