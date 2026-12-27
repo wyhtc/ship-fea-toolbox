@@ -384,27 +384,44 @@ fn translucent(base: Color32, a: u8) -> Color32 {
 
 /// 卡片底色
 fn card_fill() -> Color32 {
-    if mica() { translucent(pal().card, 206) } else { pal().card }
+    // 浅色底色本身接近白，同样的 alpha 叠在浅色材质上仍是一块白，所以浅色要压得更透
+    if mica() {
+        translucent(pal().card, if dark() { 206 } else { 178 })
+    } else {
+        pal().card
+    }
 }
 /// 侧边栏 / 状态栏 / 弹窗底色
 fn pane_fill() -> Color32 {
     if mica() {
-        translucent(pal().pane, 180)
+        translucent(pal().pane, if dark() { 180 } else { 88 })
     } else {
         pal().pane
     }
 }
 /// 主内容区底色
 fn bg_fill() -> Color32 {
-    if mica() { translucent(pal().bg, 112) } else { pal().bg }
+    if mica() {
+        translucent(pal().bg, if dark() { 112 } else { 40 })
+    } else {
+        pal().bg
+    }
 }
 /// 输入框 / 指标块底色
 fn field_fill() -> Color32 {
-    if mica() { translucent(pal().field_bg, 222) } else { pal().field_bg }
+    if mica() {
+        translucent(pal().field_bg, if dark() { 222 } else { 196 })
+    } else {
+        pal().field_bg
+    }
 }
 /// 只读文本域底色
 fn readonly_fill() -> Color32 {
-    if mica() { translucent(pal().readonly_bg, 198) } else { pal().readonly_bg }
+    if mica() {
+        translucent(pal().readonly_bg, if dark() { 198 } else { 156 })
+    } else {
+        pal().readonly_bg
+    }
 }
 
 // ==================== 嵌入资源 ====================
@@ -3437,7 +3454,7 @@ mod mica_backdrop {
         let _ = set_u32(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND);
         let _ = set_u32(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, dark as u32);
         super::diag(&format!(
-            "mica: 模式{mode} extend={hr_extend} blur={hr_blur} backdrop={backdrop}"
+            "mica: 模式{mode} dark={dark} extend={hr_extend} blur={hr_blur} backdrop={backdrop}"
         ));
         translucent
     }
