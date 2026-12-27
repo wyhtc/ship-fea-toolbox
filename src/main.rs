@@ -1729,6 +1729,11 @@ impl eframe::App for App {
         // 首帧：窗口按 1.15 倍排好，若显示器可用区域不够就收一次，避免底边跑到屏幕外
         if !self.fitted {
             self.fitted = true;
+            // 首帧的 pixels_per_point 往往还没拿到显示器真实 DPI（Windows 150%/200% 时尤其明显），
+            // 字体度量与行高是错的，表现为文字被裁、上下不居中。拿到 ppp 后重设一次缩放并重排。
+            ctx.set_zoom_factor(zoom_factor());
+            install_style(ctx);
+            ctx.request_repaint();
             if let Some(ms) = ctx.input(|i| i.viewport().monitor_size) {
                 let avail = egui::vec2(ms.x - 40.0, ms.y - 90.0);
                 let want = egui::vec2(WINDOW_SIZE[0], WINDOW_SIZE[1]);
@@ -1880,6 +1885,19 @@ fn pick_system_font() -> Option<(String, Vec<u8>, u32)> {
     None
 }
 
+/// 整体缩放系数：默认 1.15，可由 SHIPFEA_ZOOM 覆盖
+fn zoom_factor() -> f32 {
+    let mut zoom = ZOOM_DEFAULT;
+    if let Some(z) = std::env::var_os("SHIPFEA_ZOOM") {
+        if let Ok(z) = z.to_string_lossy().trim().parse::<f32>() {
+            if (0.5..=3.0).contains(&z) {
+                zoom = z;
+            }
+        }
+    }
+    zoom
+}
+
 fn install_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     let mut order: Vec<String> = Vec::new();
@@ -1927,14 +1945,7 @@ fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 
     // 整体缩放：默认 1.15，正文 14 pt 视觉约 16 pt，字形也按更大像素光栅化（更锐）
-    let mut zoom = ZOOM_DEFAULT;
-    if let Some(z) = std::env::var_os("SHIPFEA_ZOOM") {
-        if let Ok(z) = z.to_string_lossy().trim().parse::<f32>() {
-            if (0.5..=3.0).contains(&z) {
-                zoom = z;
-            }
-        }
-    }
+    let zoom = zoom_factor();
     ctx.set_zoom_factor(zoom);
     diag(&format!(
         "font: 思源黑体子集{}，系统补字={}，用户指定={}",
@@ -2276,6 +2287,7 @@ fn labeled_field(ui: &mut egui::Ui, label: &str, value: &mut String) {
             .fill(field_fill())
             .stroke(stroke)
             .rounding(Rounding::same(7.0))
+            .inner_margin(Margin::same(1.0))
             .show(ui, |ui| {
                 ui.add(
                     egui::TextEdit::singleline(value)
@@ -2283,7 +2295,7 @@ fn labeled_field(ui: &mut egui::Ui, label: &str, value: &mut String) {
                         .frame(false)
                         .font(TextStyle::Monospace)
                         .desired_width(f32::INFINITY)
-                        .margin(Margin::symmetric(9.0, 7.0))
+                        .margin(Margin::symmetric(9.0, 8.0))
                         .vertical_align(Align::Center),
                 );
             });
