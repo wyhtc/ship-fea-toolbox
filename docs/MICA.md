@@ -1,15 +1,19 @@
 # Windows 11 云母（Mica）背景
 
-> 状态：v1.0.17 采用「关玻璃 + 扩边框」路线，等真机确认。
+> 状态：v1.0.24 起采用「玻璃合成 + 扩边框 + Mica」路线。此前 v1.0.17–v1.0.23 关掉玻璃合成的判断是错的。
 
 ## 做法
 
 Windows 11 的云母是 DWM 自己画的窗口背景，程序不能伪造，只能「把客户区让出来」。四步：
 
-1. **关掉 winit 的透明玻璃**：`ViewportBuilder::with_transparent(true)` 在 Windows 上就是
-   `DwmEnableBlurBehindWindow(空区域)`，它和 system backdrop 互斥，开着它云母不会绘制。
-   所以窗口照旧用 `with_transparent(true)`（要让 glutin 的 framebuffer 带上 alpha 位），
-   但在 `App` 创建后立刻 `DwmEnableBlurBehindWindow(DWM_BB_ENABLE, fEnable=FALSE)` 把它关掉。
+1. **保持 winit 的透明玻璃开着**：`ViewportBuilder::with_transparent(true)` 在 Windows 上就是
+   `DwmEnableBlurBehindWindow(hRgnBlur = NULL)`。它不是"加一层模糊"，而是 **DWM 逐像素 alpha
+   合成的开关**——DWM 只有在窗口被标记成玻璃时才会读取客户区像素的 alpha。
+   关掉它，客户区的 alpha 一律被丢弃、窗口按不透明合成，backdrop 设成 Mica 也只会画在窗口
+   后面，永远看不见，表现就像"整窗被纯色盖住"。
+
+   > 这条是 v1.0.24 纠正的。v1.0.17–v1.0.23 的 `reset()` 里调了 `DwmEnableBlurBehindWindow(FALSE)`，
+   > 等于每帧把 alpha 合成关掉，所以那几个版本无论怎么设 backdrop 都不会有材质。
 2. **把边框扩展到整个客户区**：`DwmExtendFrameIntoClientArea(hwnd, MARGINS{-1,-1,-1,-1})`。
    云母画在窗口 frame 上，客户区默认不在 frame 里，不扩展的话云母只存在于标题栏，
    界面里的透明处会被当成不透明黑/白。
@@ -39,12 +43,15 @@ dwmapi 走手写 FFI（不引 `windows-sys`），因为主线用的是 rustc 1.7
 
   | 模式 | 做法 | 说明 |
   | --- | --- | --- |
-  | 1 | 关玻璃 + 扩边框 + Mica | 默认，理论正解 |
-  | 2 | 关玻璃 + 不扩边框 + Mica | 云母只会出现在标题栏 |
-  | 3 | 玻璃全区域 + Mica | winit 原样玻璃 + 云母 |
-  | 4 | 关玻璃 + 扩边框 + Acrylic | DWMSBT_TRANSIENTWINDOW |
-  | 5 | 扩边框 + SetWindowCompositionAttribute 亚克力 | 不依赖 system backdrop，Win10 也能用 |
-  | 6 | 全关 | 不透明对照 |
+  | 1 | 玻璃合成 + 扩边框 + Mica | 默认，三者齐备 |
+  | 2 | 不玻璃合成 + 扩边框 + Mica | 对照：验证 blur-behind 是否必需 |
+  | 3 | 玻璃合成 + 扩边框 + Acrylic | DWMSBT_TRANSIENTWINDOW |
+  | 4 | 只有玻璃合成 + 扩边框，不设 backdrop | 对照：能透出后面窗口内容说明 alpha 链路通 |
+  | 5 | 玻璃合成 + 扩边框 + SetWindowCompositionAttribute 亚克力 | 不依赖 system backdrop，Win10 也能用 |
+  | 6 | 全关（不玻璃合成、不扩边框、无 backdrop） | 不透明对照 |
+
+  判断顺序：先看模式 4 能不能透出后面的窗口内容——能，说明 alpha 链路是通的，问题在 backdrop；
+  不能，说明 `gl: 窗口帧缓冲 ALPHA_BITS=` 大概是 0，先解决 alpha 位。
 
 ## 诊断日志怎么看
 
@@ -53,7 +60,8 @@ dwmapi 走手写 FFI（不引 `windows-sys`），因为主线用的是 rustc 1.7
 ```
 gl: 窗口帧缓冲 ALPHA_BITS=8（云母需要 > 0）  ← 为 0 时客户区没有 alpha，任何背景材质都透不出来
 mica: 系统 build=22631，模式=1，透明效果=Some(1)
-mica: 模式 1 应用完成，backdrop 读回 Some(2)，需透出=true
+mica: 模式1 extend=0 blur=0 backdrop=true    ← 三个 HRESULT / bool 都为成功值
+gl: 窗口帧缓冲 ALPHA_BITS=8（云母需要 > 0）
 ```
 
 ## 已知坑一：调用成功 ≠ 画出来了
@@ -61,8 +69,9 @@ mica: 模式 1 应用完成，backdrop 读回 Some(2)，需透出=true
 `DwmSetWindowAttribute(38, 2)` 返回 S_OK、`DwmGetWindowAttribute` 读回还是 2，云母也可能
 完全不绘制。读回值只证明「属性存着」，不证明「DWM 在画」。真正会画不出来的情况：
 
-- 还开着 `DwmEnableBlurBehindWindow`（winit 的透明）→ 见上面第 1 步。
+- **关掉了** `DwmEnableBlurBehindWindow`（winit 的透明）→ DWM 不按 alpha 合成，见上面第 1 步。
 - 系统「透明效果」关掉 → 属性照样是 2，但 DWM 不画材质。
+- 客户区 GL 帧缓冲没有 alpha 位（`gl: 窗口帧缓冲 ALPHA_BITS=0`）。
 - 远程桌面会话、部分老显卡驱动。
 
 症状都是「窗口没有材质、后面的内容清楚透出来或干脆一片白」，很容易误判成代码没生效。

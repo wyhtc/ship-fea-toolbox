@@ -3038,8 +3038,9 @@ mod mica_backdrop {
     //!
     //! 已知事实：
     //! 1. `winit` 的 `with_transparent(true)` 在 Windows 上就是
-    //!    `DwmEnableBlurBehindWindow(空区域)`。它和 system backdrop 互斥时 Mica 不绘制，
-    //!    但读回 `DWMWA_SYSTEMBACKDROP_TYPE` 仍是 2，很容易误判成"已经生效"。
+    //!    `DwmEnableBlurBehindWindow(空区域)`，它是 DWM 逐像素 alpha 合成的开关，
+    //!    **必须开着**，否则 Mica 画在窗口后面永远看不见（v1.0.22 之前一直关着，
+    //!    表现像"整窗被纯色盖住"）。之前判断它与 backdrop 互斥是错的。
     //! 2. Mica 画在窗口 frame 上，客户区默认不在 frame 里，需要
     //!    `DwmExtendFrameIntoClientArea(-1)` 把整窗扩展成玻璃。
     //! 3. 系统「透明效果」关闭时 Mica 不绘制（属性照样读回 2）。
@@ -3233,35 +3234,27 @@ mod mica_backdrop {
         ) >= 0
     }
 
-    unsafe fn extend(hwnd: isize, on: bool) {
+    unsafe fn extend(hwnd: isize, on: bool) -> i32 {
         let v = if on { -1 } else { 0 };
         let margins = Margins { left: v, right: v, top: v, bottom: v };
-        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+        DwmExtendFrameIntoClientArea(hwnd, &margins)
     }
 
-    /// `hRgnBlur` 为 0 且只给 DWM_BB_ENABLE 时就是 winit 那种"空区域玻璃"
-    unsafe fn blur(hwnd: isize, full: bool) {
-        if full {
-            let mut r = Rect32 { left: 0, top: 0, right: 0, bottom: 0 };
-            GetWindowRect(hwnd, &mut r);
-            let region = CreateRectRgn(0, 0, r.right - r.left, r.bottom - r.top);
-            let bb = DwmBlurBehind {
-                flags: DWM_BB_ENABLE | DWM_BB_BLURREGION,
-                enable: 1,
-                blur_region: region,
-                transition_on_maximized: 0,
-            };
-            let _ = DwmEnableBlurBehindWindow(hwnd, &bb);
-            DeleteObject(region);
-        } else {
-            let bb = DwmBlurBehind {
-                flags: DWM_BB_ENABLE,
-                enable: 0,
-                blur_region: 0,
-                transition_on_maximized: 0,
-            };
-            let _ = DwmEnableBlurBehindWindow(hwnd, &bb);
-        }
+    /// 与 winit 的 `with_transparent(true)` 完全同款：只给 `DWM_BB_ENABLE`、`hRgnBlur` 留空，
+    /// 表示「整个窗口按玻璃合成」。
+    ///
+    /// 这个调用不是"加一层模糊"，它是 **DWM 逐像素 alpha 合成的开关**：
+    /// 关掉以后 DWM 把窗口当不透明窗口合成，客户区里的 alpha 一律被丢弃，
+    /// 于是 backdrop 设成了 Mica 也只会画在窗口后面、永远看不见——
+    /// 表现就像"整窗被纯色盖住"。
+    unsafe fn blur(hwnd: isize, on: bool) -> i32 {
+        let bb = DwmBlurBehind {
+            flags: DWM_BB_ENABLE,
+            enable: if on { 1 } else { 0 },
+            blur_region: 0,
+            transition_on_maximized: 0,
+        };
+        DwmEnableBlurBehindWindow(hwnd, &bb)
     }
 
     type SetWcaFn = unsafe extern "system" fn(isize, *mut WindowCompositionAttribData) -> i32;
@@ -3314,8 +3307,11 @@ mod mica_backdrop {
     }
 
     unsafe fn reset(hwnd: isize) {
-        extend(hwnd, false);
-        blur(hwnd, false);
+        let _ = extend(hwnd, false);
+        // 注意：**不能**在这里关 blur-behind。它才是 DWM 逐像素 alpha 合成的开关，
+        // 关掉之后窗口被当作不透明窗口合成，Mica 永远画不出来。
+        // 需要"不透明"的档位自己调用 blur(hwnd, false)。
+        let _ = blur(hwnd, true);
         accent(hwnd, ACCENT_DISABLED, false);
         let _ = set_u32(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_NONE);
     }
@@ -3323,35 +3319,51 @@ mod mica_backdrop {
     /// 应用指定模式，返回「客户区是否需要透出」
     unsafe fn apply_mode(hwnd: isize, mode: u32, dark: bool) -> bool {
         reset(hwnd);
+        let mut hr_extend = -1;
+        let mut hr_blur = -1;
+        let mut backdrop = false;
         let translucent = match mode {
+            // 1（默认）：玻璃合成 + 扩边框 + Mica —— 三者齐备才可能画出来
             1 => {
-                extend(hwnd, true);
-                set_backdrop(hwnd, DWMSBT_MAINWINDOW);
+                hr_extend = extend(hwnd, true);
+                backdrop = set_backdrop(hwnd, DWMSBT_MAINWINDOW);
                 true
             }
+            // 2：同上但不做玻璃合成（对照：验证 blur-behind 是不是必需）
             2 => {
-                set_backdrop(hwnd, DWMSBT_MAINWINDOW);
+                hr_blur = blur(hwnd, false);
+                hr_extend = extend(hwnd, true);
+                backdrop = set_backdrop(hwnd, DWMSBT_MAINWINDOW);
                 true
             }
+            // 3：Acrylic 亚克力（透明类型 3），同样扩边框
             3 => {
-                blur(hwnd, true);
-                set_backdrop(hwnd, DWMSBT_MAINWINDOW);
+                hr_extend = extend(hwnd, true);
+                backdrop = set_backdrop(hwnd, DWMSBT_TRANSIENTWINDOW);
                 true
             }
+            // 4：只有玻璃合成、不设 backdrop（对照：能透出后面窗口内容就说明 alpha 链路通）
             4 => {
-                extend(hwnd, true);
-                set_backdrop(hwnd, DWMSBT_TRANSIENTWINDOW);
+                hr_extend = extend(hwnd, true);
                 true
             }
+            // 5：SetWindowCompositionAttribute 亚克力（未文档化接口）
             5 => {
-                extend(hwnd, true);
+                hr_extend = extend(hwnd, true);
                 accent(hwnd, ACCENT_ENABLE_ACRYLICBLURBEHIND, dark);
                 true
             }
-            _ => false,
+            // 6：全关对照
+            _ => {
+                hr_blur = blur(hwnd, false);
+                false
+            }
         };
         let _ = set_u32(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND);
         let _ = set_u32(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, dark as u32);
+        super::diag(&format!(
+            "mica: 模式{mode} extend={hr_extend} blur={hr_blur} backdrop={backdrop}"
+        ));
         translucent
     }
 
