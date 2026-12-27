@@ -615,6 +615,9 @@ struct App {
     sidebar_right: f32,
     /// 状态栏顶边（逻辑点）
     status_top: f32,
+    /// 侧栏左下角的"最近一次切换"提示（F10 背景材质 / 主题）及其时间
+    switch_hint: String,
+    switch_hint_at: f64,
 }
 
 impl App {
@@ -661,6 +664,8 @@ impl App {
             fitted: false,
             sidebar_right: 0.0,
             status_top: 0.0,
+            switch_hint: String::new(),
+            switch_hint_at: 0.0,
         }
     }
 
@@ -675,6 +680,8 @@ impl App {
 
     // ---------- 侧边栏 ----------
     fn sidebar(&mut self, ctx: &egui::Context) {
+        let hint_text = self.switch_hint.clone();
+        let hint_at = self.switch_hint_at;
         let mut switch_to: Option<usize> = None;
         let panel = egui::SidePanel::left("nav")
             .exact_width(214.0)
@@ -758,6 +765,8 @@ impl App {
                                 ThemeMode::Dark => "深色",
                                 ThemeMode::System => "跟随系统",
                             };
+                            self.switch_hint = format!("主题：{name}");
+                            self.switch_hint_at = ctx.input(|i| i.time);
                             self.set_status(format!("主题：{name}"), Tone::Ok);
                         }
                     });
@@ -778,6 +787,28 @@ impl App {
                                 .size(10.5)
                                 .color(pal().faint),
                         );
+                    });
+                    // 背景材质 / 主题的最近一次切换：5 秒内在这里高亮显示，之后回落成当前档位常驻
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(16.0);
+                        let m = mica_backdrop::current_mode();
+                        let now = ctx.input(|i| i.time);
+                        let fresh = !hint_text.is_empty() && (now - hint_at) < 5.0;
+                        if fresh {
+                            // 界面是事件驱动重绘的，这里要自己排一次，否则提示会一直停在屏幕上
+                            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+                        }
+                        let (text, color) = if fresh {
+                            (hint_text.clone(), pal().accent)
+                        } else {
+                            (
+                                format!("背景模式 {m} · {}", mica_backdrop::mode_name(m)),
+                                pal().faint,
+                            )
+                        };
+                        ui.label(RichText::new(text).size(10.5).color(color))
+                            .on_hover_text("按 F10 依次切换：1 不透明 / 2 云母 / 3 系统亚克力 / 4 亚克力");
                     });
                 });
             });
@@ -1686,10 +1717,10 @@ impl eframe::App for App {
             install_style(ctx);
             let m = mica_backdrop::current_mode();
             diag(&format!("mica: 手动切到模式 {m}，透出={on}"));
-            self.set_status(
-                format!("背景模式 {m} · {}", if on { "半透明" } else { "不透明" }),
-                Tone::Ok,
-            );
+            let msg = format!("背景模式 {m} · {}", if on { "半透明" } else { "不透明" });
+            self.switch_hint = msg.clone();
+            self.switch_hint_at = ctx.input(|i| i.time);
+            self.set_status(msg, Tone::Ok);
             ctx.request_repaint();
         }
 
@@ -3062,10 +3093,18 @@ mod mica_backdrop {
         false
     }
     pub fn current_mode() -> u32 {
-        0
+        1
     }
     pub fn cycle_mode() -> u32 {
-        0
+        1
+    }
+    pub fn mode_name(m: u32) -> &'static str {
+        match m {
+            2 => "云母",
+            3 => "系统亚克力",
+            4 => "亚克力",
+            _ => "不透明",
+        }
     }
     pub fn reapply(_dark: bool) -> bool {
         false
@@ -3092,13 +3131,11 @@ mod mica_backdrop {
     //! 5. 模式 5 走 `SetWindowCompositionAttribute` 的亚克力模糊，不依赖 system backdrop，
     //!    Win10/11 都能用，作为 Mica 完全不可用时的替代材质。
     //!
-    //! 模式表：
-    //! 1 = 关玻璃 + 扩边框 + Mica（默认）
-    //! 2 = 关玻璃 + 不扩边框 + Mica（云母只可能在标题栏）
-    //! 3 = 玻璃全区域 + Mica
-    //! 4 = 关玻璃 + 扩边框 + Acrylic（DWMSBT_TRANSIENTWINDOW）
-    //! 5 = 扩边框 + SetWindowCompositionAttribute 亚克力
-    //! 6 = 全关（不透明对照）
+    //! 模式表（实测后定稿的 4 档，编号即显示编号）：
+    //! 1 = 全关（不透明，默认；浅色下最清晰）
+    //! 2 = 玻璃合成 + 扩边框 + Mica
+    //! 3 = 玻璃合成 + 扩边框 + Acrylic（DWMSBT_TRANSIENTWINDOW）
+    //! 4 = 玻璃合成 + 扩边框 + SetWindowCompositionAttribute 亚克力
 
     use std::ffi::c_void;
     use std::mem::size_of;
@@ -3403,6 +3440,16 @@ mod mica_backdrop {
             "mica: 模式{mode} extend={hr_extend} blur={hr_blur} backdrop={backdrop}"
         ));
         translucent
+    }
+
+    /// 档位显示名，侧栏底部常驻显示「背景模式 N · 名称」
+    pub fn mode_name(m: u32) -> &'static str {
+        match m {
+            2 => "云母",
+            3 => "系统亚克力",
+            4 => "亚克力",
+            _ => "不透明",
+        }
     }
 
     pub fn current_mode() -> u32 {
