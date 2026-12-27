@@ -62,6 +62,8 @@ struct Palette {
     /// 侧栏 / 状态栏 / 弹窗底色（深色下比卡片更沉一档）
     pane: Color32,
     border: Color32,
+    /// 侧栏与状态栏的分界线（比 border 更淡、半透明，叠在云母上不突兀）
+    divider: Color32,
     field_bg: Color32,
     readonly_bg: Color32,
     field_border: Color32,
@@ -86,6 +88,7 @@ const LIGHT_PAL: Palette = Palette {
     card: Color32::from_rgb(0xFF, 0xFF, 0xFF),
     pane: Color32::from_rgb(0xFF, 0xFF, 0xFF),
     border: Color32::from_rgb(0xE2, 0xE7, 0xF0),
+    divider: Color32::from_rgba_premultiplied(0xAC, 0xB2, 0xBC, 0xD0),
     field_bg: Color32::from_rgb(0xF2, 0xF5, 0xFA),
     readonly_bg: Color32::from_rgb(0xEF, 0xF3, 0xF9),
     field_border: Color32::from_rgb(0xC2, 0xCE, 0xE2),
@@ -109,6 +112,7 @@ const DARK_PAL: Palette = Palette {
     card: Color32::from_rgb(0x1B, 0x1F, 0x26),
     pane: Color32::from_rgb(0x10, 0x12, 0x16),
     border: Color32::from_rgb(0x2A, 0x30, 0x39),
+    divider: Color32::from_rgba_premultiplied(0x2D, 0x33, 0x3D, 0xC0),
     field_bg: Color32::from_rgb(0x23, 0x28, 0x30),
     readonly_bg: Color32::from_rgb(0x1F, 0x24, 0x2B),
     field_border: Color32::from_rgb(0x3A, 0x42, 0x4D),
@@ -331,6 +335,8 @@ static MICA: AtomicBool = AtomicBool::new(false);
 static MICA_TRIES: AtomicU32 = AtomicU32::new(0);
 /// 启用之后还要「钉住」背景类型的帧计数（winit 显示窗口会把 DWM 属性冲掉）
 static MICA_KEEP: AtomicU32 = AtomicU32::new(0);
+/// 复查系统「透明效果」开关的帧计数（约每秒一次）
+static MICA_POLL: AtomicU32 = AtomicU32::new(0);
 
 #[inline]
 fn mica() -> bool {
@@ -570,10 +576,22 @@ struct App {
     dialog: Option<(String, String)>,
     /// 首帧按显示器可用区域收一次窗口尺寸
     fitted: bool,
+    /// 侧栏右边界（逻辑点），分界线按设备像素对齐后画在这里
+    sidebar_right: f32,
+    /// 状态栏顶边（逻辑点）
+    status_top: f32,
 }
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        // 云母要靠 framebuffer 的 alpha 才能透出来；alpha 位为 0 时整窗是不透明的，
+        // 此时即使 DWM 属性设成功也看不到材质，日志里留个证据。
+        if let Some(gl) = &cc.gl {
+            use eframe::glow::HasContext as _;
+            const GL_ALPHA_BITS: u32 = 0x0D55;
+            let bits = unsafe { gl.get_parameter_i32(GL_ALPHA_BITS) };
+            diag(&format!("gl: ALPHA_BITS={bits}（云母需要 > 0）"));
+        }
         let first_try = mica_backdrop::try_apply(true);
         diag(&format!("mica: 首次尝试 -> {first_try}"));
         MICA.store(first_try, Ordering::Relaxed);
@@ -601,6 +619,8 @@ impl App {
             tone: Tone::Ok,
             dialog: None,
             fitted: false,
+            sidebar_right: 0.0,
+            status_top: 0.0,
         }
     }
 
@@ -616,7 +636,7 @@ impl App {
     // ---------- 侧边栏 ----------
     fn sidebar(&mut self, ctx: &egui::Context) {
         let mut switch_to: Option<usize> = None;
-        egui::SidePanel::left("nav")
+        let panel = egui::SidePanel::left("nav")
             .exact_width(214.0)
             .resizable(false)
             .frame(egui::Frame::none().fill(pane_fill()))
@@ -716,11 +736,7 @@ impl App {
                 });
             });
 
-        egui::SidePanel::left("nav_sep")
-            .exact_width(1.0)
-            .resizable(false)
-            .frame(egui::Frame::none().fill(pal().border))
-            .show(ctx, |_| {});
+        self.sidebar_right = panel.response.rect.right();
 
         if let Some(i) = switch_to {
             self.page = i;
@@ -730,12 +746,7 @@ impl App {
 
     // ---------- 状态栏 ----------
     fn status_bar(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::bottom("status_sep")
-            .exact_height(1.0)
-            .frame(egui::Frame::none().fill(pal().border))
-            .show(ctx, |_| {});
-
-        egui::TopBottomPanel::bottom("status")
+        let panel = egui::TopBottomPanel::bottom("status")
             .exact_height(30.0)
             .frame(egui::Frame::none().fill(pane_fill()).inner_margin(Margin {
                 left: 16.0,
@@ -761,6 +772,37 @@ impl App {
                     });
                 });
             });
+        self.status_top = panel.response.rect.top();
+    }
+
+    /// 侧栏竖线 + 状态栏横线：自绘 1 物理像素矩形。
+    /// 用 panel 占 1 点宽会被 DPI×zoom 缩放成 1.7 像素，落在半像素上就糊成两行淡线，
+    /// 不同纵坐标处宽窄不一（看着"上粗下细"），所以这里按设备像素对齐后实心填色。
+    fn draw_dividers(&self, ctx: &egui::Context) {
+        if self.sidebar_right <= 0.0 || self.status_top <= 0.0 {
+            return;
+        }
+        let ppp = ctx.pixels_per_point();
+        let snap = |v: f32| (v * ppp).round() / ppp;
+        let one = 1.0 / ppp;
+        let screen = ctx.screen_rect();
+        let x = snap(self.sidebar_right);
+        let y = snap(self.status_top);
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Middle,
+            egui::Id::new("window_dividers"),
+        ));
+        let c = pal().divider;
+        painter.rect_filled(
+            egui::Rect::from_min_max(egui::pos2(x - one, screen.top()), egui::pos2(x, y)),
+            0.0,
+            c,
+        );
+        painter.rect_filled(
+            egui::Rect::from_min_max(egui::pos2(x - one, y - one), egui::pos2(screen.right(), y)),
+            0.0,
+            c,
+        );
     }
 
     // ---------- 页头 ----------
@@ -1590,6 +1632,30 @@ impl eframe::App for App {
             }
         }
 
+        // 系统「透明效果」开关随时会被切：关掉后 Mica 不再绘制，整窗扩展过的客户区
+        // 就成了没有底色的一块黑玻璃（透明再打开也回不来）。所以每秒复查一次，
+        // 关了就退回不透明窗口，重新打开就再启用一遍。
+        if MICA_POLL.fetch_add(1, Ordering::Relaxed) % 60 == 0 {
+            match mica_backdrop::transparency_on() {
+                Some(false) if mica() => {
+                    mica_backdrop::teardown();
+                    MICA.store(false, Ordering::Relaxed);
+                    diag("mica: 系统透明效果已关闭，退回不透明");
+                    ctx.request_repaint();
+                }
+                Some(true) if !mica() => {
+                    MICA_TRIES.store(0, Ordering::Relaxed);
+                    if mica_backdrop::try_apply(true) {
+                        MICA.store(true, Ordering::Relaxed);
+                        MICA_KEEP.store(0, Ordering::Relaxed);
+                        diag("mica: 系统透明效果已恢复，重新启用云母");
+                        ctx.request_repaint();
+                    }
+                }
+                _ => {}
+            }
+        }
+
         // 系统主题可能随时变（跟随系统模式），变了就重排配色
         let want_dark = resolve_dark(ctx);
         if want_dark != dark() {
@@ -1647,11 +1713,6 @@ impl eframe::App for App {
 
         self.sidebar(ctx);
         self.status_bar(ctx);
-        egui::SidePanel::left("nav_sep")
-            .exact_width(1.0)
-            .resizable(false)
-            .frame(egui::Frame::none().fill(pal().border))
-            .show(ctx, |_| {});
 
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(bg_fill()).inner_margin(Margin {
@@ -1690,6 +1751,7 @@ impl eframe::App for App {
             });
 
         self.dialog(ctx);
+        self.draw_dividers(ctx);
     }
 }
 
@@ -2916,19 +2978,42 @@ mod mica_backdrop {
         false
     }
     pub fn set_dark(_dark: bool) {}
+    pub fn transparency_on() -> Option<bool> {
+        None
+    }
+    pub fn teardown() {}
 }
 
 #[cfg(windows)]
 mod mica_backdrop {
-    //! 只做三件事：让 DWM 背景延伸到客户区、开启 Mica、设置圆角。
-    //! 全部走 dwmapi 的公开接口；Win7/8/10 上调用会返回错误，界面随即退回不透明样式。
+    //! Windows 11 云母背景。踩过的坑都写在注释里：
+    //!
+    //! 1. `winit` 的 `with_transparent(true)` 在 Windows 上就是
+    //!    `DwmEnableBlurBehindWindow(空区域)`。它和 system backdrop 互斥——开着它
+    //!    Mica 根本不会绘制，窗口只是一块"透明玻璃"，后面窗口的文字清清楚楚透出来。
+    //!    此时 `DWMWA_SYSTEMBACKDROP_TYPE` 读回仍然是 2，极易误判成"已经生效"。
+    //! 2. Mica 画在窗口 frame 上，客户区默认不在 frame 里。必须
+    //!    `DwmExtendFrameIntoClientArea(-1)` 把整窗扩展成玻璃，界面里 alpha=0 的地方
+    //!    才会透出云母。
+    //! 3. 系统「设置-个性化-颜色-透明效果」关闭时 Mica 不绘制，属性照样读回 2。
+    //! 4. build < 22000（Win10 及更早）一律不启用，界面退回不透明样式。
+    //!
+    //! 可用 `SHIPFEA_MICA_MODE` 切换实现做对照：1=关玻璃+扩边框（默认）、
+    //! 2=只关玻璃、3=老做法（什么都不动，只设 backdrop）。
 
     use std::ffi::c_void;
+    use std::mem::size_of;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// set_dark 被调用的次数：前几次做完整设置，之后只做轻量重设
+    static APPLY_N: AtomicU32 = AtomicU32::new(0);
 
     #[link(name = "dwmapi")]
     extern "system" {
         fn DwmSetWindowAttribute(hwnd: isize, attr: u32, value: *const c_void, size: u32) -> i32;
         fn DwmGetWindowAttribute(hwnd: isize, attr: u32, value: *mut c_void, size: u32) -> i32;
+        fn DwmEnableBlurBehindWindow(hwnd: isize, bb: *const DwmBlurBehind) -> i32;
+        fn DwmExtendFrameIntoClientArea(hwnd: isize, margins: *const Margins) -> i32;
     }
 
     #[link(name = "user32")]
@@ -2943,6 +3028,24 @@ mod mica_backdrop {
         fn GetCurrentProcessId() -> u32;
     }
 
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn RtlGetVersion(info: *mut OsVersionInfoW) -> i32;
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegGetValueW(
+            hkey: isize,
+            sub_key: *const u16,
+            value: *const u16,
+            flags: u32,
+            kind: *mut u32,
+            data: *mut c_void,
+            data_size: *mut u32,
+        ) -> i32;
+    }
+
     // DWM 属性编号（Windows SDK 里的枚举值）
     const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
     const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
@@ -2952,6 +3055,71 @@ mod mica_backdrop {
 
     const DWMWCP_ROUND: u32 = 2;
     const DWMSBT_MAINWINDOW: u32 = 2; // Mica
+
+    const DWM_BB_ENABLE: u32 = 1;
+    const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as i32 as isize;
+    const RRF_RT_REG_DWORD: u32 = 0x0000_0010;
+
+    #[repr(C)]
+    struct Margins {
+        left: i32,
+        right: i32,
+        top: i32,
+        bottom: i32,
+    }
+
+    #[repr(C)]
+    struct DwmBlurBehind {
+        flags: u32,
+        enable: i32,
+        blur_region: isize,
+        transition_on_maximized: i32,
+    }
+
+    #[repr(C)]
+    struct OsVersionInfoW {
+        size: u32,
+        major: u32,
+        minor: u32,
+        build: u32,
+        platform_id: u32,
+        csd_version: [u16; 128],
+    }
+
+    fn os_build() -> u32 {
+        let mut info = OsVersionInfoW {
+            size: size_of::<OsVersionInfoW>() as u32,
+            major: 0,
+            minor: 0,
+            build: 0,
+            platform_id: 0,
+            csd_version: [0; 128],
+        };
+        let ok = unsafe { RtlGetVersion(&mut info) } == 0;
+        if ok { info.build } else { 0 }
+    }
+
+    /// 系统「透明效果」开关（关掉时 Mica 不绘制）
+    fn transparency_enabled() -> Option<u32> {
+        let sub: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize\0"
+            .encode_utf16()
+            .collect();
+        let val: Vec<u16> = "EnableTransparency\0".encode_utf16().collect();
+        let mut data: u32 = 0;
+        let mut size = size_of::<u32>() as u32;
+        let hr = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                sub.as_ptr(),
+                val.as_ptr(),
+                RRF_RT_REG_DWORD,
+                std::ptr::null_mut(),
+                &mut data as *mut u32 as *mut c_void,
+                &mut size,
+            )
+        };
+        if hr == 0 { Some(data) } else { None }
+    }
 
     /// 读回属性，用于确认「调用成功」之后系统是不是真的按 Mica 渲染
     unsafe fn get_u32(hwnd: isize, attr: u32) -> Option<u32> {
@@ -2965,8 +3133,17 @@ mod mica_backdrop {
             hwnd,
             attr,
             &value as *const u32 as *const c_void,
-            std::mem::size_of::<u32>() as u32,
+            size_of::<u32>() as u32,
         ) >= 0
+    }
+
+    /// `SHIPFEA_MICA_MODE`：1=关玻璃+扩边框（默认）、2=只关玻璃、3=老做法
+    fn mode() -> u32 {
+        std::env::var("SHIPFEA_MICA_MODE")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|m| *m >= 1 && *m <= 3)
+            .unwrap_or(1)
     }
 
     /// 枚举本进程的顶层窗口：优先取 winit 主窗口（类名 "Window Class"），
@@ -3010,23 +3187,98 @@ mod mica_backdrop {
         unsafe {
             EnumWindows(enum_cb, &mut search as *mut Search as isize);
         }
-        let hwnd = if search.found != 0 {
-            search.found
-        } else {
-            search.fallback
-        };
+        let hwnd = if search.found != 0 { search.found } else { search.fallback };
         if hwnd == 0 { None } else { Some(hwnd) }
     }
 
-    /// 切换浅/深：深色下云母会变暗，标题栏文字由系统按此属性决定颜色
+    /// 完整设置：关玻璃 → 扩边框 → backdrop → 圆角 → 深浅
+    unsafe fn apply(hwnd: isize, dark: bool, verbose: bool) -> bool {
+        let m = mode();
+        if m <= 2 {
+            let bb = DwmBlurBehind {
+                flags: DWM_BB_ENABLE,
+                enable: 0,
+                blur_region: 0,
+                transition_on_maximized: 0,
+            };
+            let hr = DwmEnableBlurBehindWindow(hwnd, &bb);
+            if verbose {
+                super::diag(&format!("mica: 关闭 blur-behind（winit 的透明玻璃）-> hr={hr}"));
+            }
+        }
+        if m == 1 {
+            let margins = Margins { left: -1, right: -1, top: -1, bottom: -1 };
+            let hr = DwmExtendFrameIntoClientArea(hwnd, &margins);
+            if verbose {
+                super::diag(&format!("mica: 扩展边框到整个客户区 -> hr={hr}"));
+            }
+        }
+        let mut ok = set_u32(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_MAINWINDOW);
+        if !ok {
+            // Win11 21H2：旧属性，1 表示启用云母
+            ok = set_u32(hwnd, DWMWA_MICA_LEGACY, 1);
+        }
+        if verbose {
+            super::diag(&format!(
+                "mica: DwmSetWindowAttribute(38, Mica) -> {ok}，读回 {back:?}",
+                back = get_u32(hwnd, DWMWA_SYSTEMBACKDROP_TYPE)
+            ));
+        }
+        if !ok {
+            // 拿不到背景类型就还原透明扩展，避免窗口变成没有底色的玻璃
+            if m == 1 {
+                let zero = Margins { left: 0, right: 0, top: 0, bottom: 0 };
+                let _ = DwmExtendFrameIntoClientArea(hwnd, &zero);
+            }
+            return false;
+        }
+        let _ = set_u32(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND);
+        let _ = set_u32(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, dark as u32);
+        true
+    }
+
+    /// 轻量重设：只写背景类型、圆角、深浅，不动透明扩展（每帧调用也不会闪）
+    unsafe fn light(hwnd: isize, dark: bool) {
+        let mut ok = set_u32(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_MAINWINDOW);
+        if !ok {
+            ok = set_u32(hwnd, DWMWA_MICA_LEGACY, 1);
+        }
+        let _ = ok;
+        let _ = set_u32(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND);
+        let _ = set_u32(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, dark as u32);
+    }
+
+    /// 系统「透明效果」当前是否打开：None = 读不到（非 Windows / 注册表无此项）
+    pub fn transparency_on() -> Option<bool> {
+        transparency_enabled().map(|v| v != 0)
+    }
+
+    /// 退回不透明窗口：撤销玻璃扩展、关掉背景类型、恢复 winit 原本的玻璃区域。
+    /// 系统把「透明效果」关掉时必须走这里，否则客户区是一块没有底色的黑玻璃。
+    pub fn teardown() {
+        if let Some(hwnd) = find_window() {
+            unsafe {
+                let zero = Margins { left: 0, right: 0, top: 0, bottom: 0 };
+                let _ = DwmExtendFrameIntoClientArea(hwnd, &zero);
+                let _ = set_u32(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, 1); // DWMSBT_NONE
+            }
+        }
+    }
+
+    /// 切换浅/深：深色下云母会变暗，标题栏文字。前几帧做完整设置（可能赶上 winit 重建窗口），
+    /// 之后只做轻量重设，把被 DWM 冲掉的属性钉回去。
     pub fn set_dark(dark: bool) {
         if std::env::var_os("SHIPFEA_NO_MICA").is_some() {
             return;
         }
         if let Some(hwnd) = find_window() {
+            let n = APPLY_N.fetch_add(1, Ordering::Relaxed);
             unsafe {
-                let _ = set_u32(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, dark as u32);
-                let _ = set_u32(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_MAINWINDOW);
+                if n < 8 {
+                    apply(hwnd, dark, false);
+                } else {
+                    light(hwnd, dark);
+                }
             }
         }
     }
@@ -3038,44 +3290,37 @@ mod mica_backdrop {
             }
             return false;
         }
+        let build = os_build();
+        if verbose {
+            super::diag(&format!(
+                "mica: 系统 build={build}，模式={}，透明效果={:?}",
+                mode(),
+                transparency_enabled()
+            ));
+        }
+        // Win10 及更早没有 system backdrop，硬设只会得到错误码
+        if build != 0 && build < 22000 {
+            if verbose {
+                super::diag("mica: 不是 Win11（build < 22000），按不透明处理");
+            }
+            return false;
+        }
+        if transparency_enabled() == Some(0) {
+            if verbose {
+                super::diag("mica: 系统「透明效果」已关闭，Mica 不会绘制，按不透明处理");
+            }
+            return false;
+        }
         let Some(hwnd) = find_window() else {
             if verbose {
                 super::diag("mica: 未枚举到本进程顶层窗口");
             }
             return false;
         };
-        unsafe {
-            // Win11 22H2+：系统背景类型 = Mica
-            let mut ok = set_u32(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_MAINWINDOW);
-            if verbose {
-                super::diag(&format!("mica: hwnd={hwnd} DwmSetWindowAttribute(38, Mica) -> {ok}"));
-            }
-            if !ok {
-                // Win11 21H2：旧属性，1 表示启用云母
-                ok = set_u32(hwnd, DWMWA_MICA_LEGACY, 1);
-                if verbose {
-                    super::diag(&format!("mica: 回退 1029 -> {ok}"));
-                }
-            }
-            if !ok {
-                return false;
-            }
-            // 读回确认：调用返回 S_OK 但系统透明效果被关掉时，这里会读不到 Mica
-            if verbose {
-                let back = get_u32(hwnd, DWMWA_SYSTEMBACKDROP_TYPE);
-                super::diag(&format!("mica: 读回 SYSTEMBACKDROP_TYPE -> {back:?}（期望 Some(2)）"));
-                if back.is_none() {
-                    super::diag("mica: 读回失败，常见原因是系统「设置-个性化-颜色-透明效果」被关闭，或窗口不在 DWM 合成中");
-                }
-            }
-            // 圆角（Win11）
-            let _ = set_u32(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND);
-            // 强制浅色：系统深色模式下云母会变暗，白底深字会看不清
-            let _ = set_u32(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, 0);
-            true
-        }
+        unsafe { apply(hwnd, super::dark(), verbose) }
     }
 }
+
 
 fn main() {
     install_diagnostics();
