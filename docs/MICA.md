@@ -43,14 +43,13 @@ dwmapi 走手写 FFI（不引 `windows-sys`），因为主线用的是 rustc 1.7
 
   | 模式 | 做法 | 说明 |
   | --- | --- | --- |
-  | 6 | 全关（不玻璃合成、不扩边框、无 backdrop） | **默认**。不透明窗口，浅色主题下最适合阅读 |
-  | 1 | 玻璃合成 + 扩边框 + Mica | Win11 云母，深色下浅淡透出壁纸色调 |
+  | 1 | 全关（不玻璃合成、不扩边框、无 backdrop） | **默认**。不透明窗口，浅色主题下最适合阅读 |
+  | 2 | 玻璃合成 + 扩边框 + Mica | Win11 云母，深色下浅淡透出壁纸色调 |
   | 3 | 玻璃合成 + 扩边框 + Acrylic | `DWMSBT_TRANSIENTWINDOW`，深色下效果明显 |
-  | 5 | 玻璃合成 + 扩边框 + SetWindowCompositionAttribute 亚克力 | 不走 system backdrop，深色下同样有效 |
+  | 4 | 玻璃合成 + 扩边框 + SetWindowCompositionAttribute 亚克力 | 不走 system backdrop，深色下同样有效 |
 
-  已移除的两档：模式 2（不做玻璃合成 + Mica，实测与 1 表现接近）、模式 4（只做玻璃合成，
-  透出后面窗口内容，影响阅读）。两者曾用于验证 alpha 链路，结论已取得：本机 blur-behind
-  调用成功、客户区 alpha 生效，Mica/Acrylic 能被 DWM 采纳。
+  早期用于验证 alpha 链路的两个对照档（不做玻璃合成的 Mica、只做玻璃合成不设 backdrop）
+  在实测拿到结论后已移除：本机 blur-behind 调用成功、客户区 alpha 生效，Mica/Acrylic 能被 DWM 采纳。
 
 ## 诊断日志怎么看
 
