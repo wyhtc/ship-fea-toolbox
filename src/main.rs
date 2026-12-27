@@ -1648,14 +1648,15 @@ impl eframe::App for App {
 
         // F10：循环切换背景材质模式（1..6），换到能生效的那一档，状态栏会显示当前模式
         if ctx.input(|i| i.key_pressed(egui::Key::F10)) {
-            let m = mica_backdrop::cycle_mode();
+            mica_backdrop::cycle_mode();
             MICA_TRIES.store(0, Ordering::Relaxed);
             MICA_KEEP.store(0, Ordering::Relaxed);
             let on = mica_backdrop::try_apply(true);
             install_style(ctx);
+            let m = mica_backdrop::current_mode();
             diag(&format!("mica: 手动切到模式 {m}，透出={on}"));
             self.set_status(
-                format!("背景模式 {m} · {}", if on { "半透明" } else { "不透明" }),
+                format!("背景模式 {m}/6 · {}", if on { "半透明" } else { "不透明" }),
                 Tone::Ok,
             );
             ctx.request_repaint();
@@ -3130,6 +3131,9 @@ mod mica_backdrop {
 
     /// 当前模式（1..6），默认 1
     static MODE: AtomicU32 = AtomicU32::new(1);
+    /// 起始模式只定一次：之前 try_apply 每次都把 MODE 写回 1，
+    /// 导致 F10 循环永远在 1→2→1→2 之间打转（看起来"只有两个模式"）。
+    static MODE_INITED: AtomicBool = AtomicBool::new(false);
     /// 当前模式是否"客户区需要透出"（决定清屏 alpha 与各层填色是否半透明）
     static TRANSLUCENT: AtomicBool = AtomicBool::new(false);
 
@@ -3468,15 +3472,15 @@ mod mica_backdrop {
             TRANSLUCENT.store(false, Ordering::Relaxed);
             return false;
         }
-        // 环境变量指定起始模式
-        if let Ok(v) = std::env::var("SHIPFEA_MICA_MODE") {
-            if let Ok(m) = v.trim().parse::<u32>() {
-                if (1..=6).contains(&m) {
-                    MODE.store(m, Ordering::Relaxed);
+        // 起始模式只在第一次调用时确定，之后由 F10 / 环境变量自行维护
+        if !MODE_INITED.swap(true, Ordering::Relaxed) {
+            if let Ok(v) = std::env::var("SHIPFEA_MICA_MODE") {
+                if let Ok(m) = v.trim().parse::<u32>() {
+                    if (1..=6).contains(&m) {
+                        MODE.store(m, Ordering::Relaxed);
+                    }
                 }
             }
-        } else {
-            MODE.store(1, Ordering::Relaxed);
         }
         let build = os_build();
         let tray = transparency_enabled();
@@ -3493,7 +3497,7 @@ mod mica_backdrop {
             TRANSLUCENT.store(false, Ordering::Relaxed);
             return false;
         }
-        if tray == Some(0) && current_mode() <= 4 {
+        if tray == Some(0) && current_mode() <= 3 {
             if verbose {
                 super::diag("mica: 系统「透明效果」已关闭，Mica 不会绘制，按不透明处理");
             }
