@@ -205,36 +205,56 @@ fn parse_theme(v: &str) -> Option<ThemeMode> {
     }
 }
 
-/// 读上次记住的主题
+/// 读上次记住的主题。
+/// exe 目录和用户配置目录都可能存在 ini（用户换目录放新版 exe 时旧文件会留在原处），
+/// 所以不按顺序取第一个命中，而是取修改时间最新的那个，避免被旧文件压住。
 fn load_saved_theme() -> Option<ThemeMode> {
+    let mut best: Option<(std::time::SystemTime, ThemeMode, std::path::PathBuf)> = None;
     for p in settings_paths() {
         let Ok(text) = std::fs::read_to_string(&p) else {
             continue;
         };
+        let mtime = p
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
         for line in text.lines() {
             if let Some(v) = line.trim().strip_prefix("theme=") {
                 if let Some(m) = parse_theme(v) {
-                    diag(&format!("settings: 记住的主题 {} <- {}", theme_key(m), p.display()));
-                    return Some(m);
+                    let newer = match &best {
+                        Some((t, _, _)) => mtime > *t,
+                        None => true,
+                    };
+                    if newer {
+                        best = Some((mtime, m, p.clone()));
+                    }
                 }
+                break;
             }
         }
     }
-    None
+    best.map(|(_, m, p)| {
+        diag(&format!("settings: 记住的主题 {} <- {}", theme_key(m), p.display()));
+        m
+    })
 }
 
-/// 记住主题：写第一个能写的位置，失败静默（只记日志，不影响使用）
+/// 记住主题：每个候选位置都写一份，失败静默（只记日志，不影响使用）。
+/// 写多份是为了下一次从别的目录启动（换目录放新版 exe）也能读回来。
 fn save_theme(mode: ThemeMode) {
+    let mut written = false;
     for p in settings_paths() {
         if let Some(dir) = p.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
         if std::fs::write(&p, format!("theme={}\n", theme_key(mode))).is_ok() {
             diag(&format!("settings: 主题已记住 -> {}", p.display()));
-            return;
+            written = true;
         }
     }
-    diag("settings: 主题记忆写入失败（目录不可写）");
+    if !written {
+        diag("settings: 主题记忆写入失败（目录不可写）");
+    }
 }
 
 /// 环境变量预设：SHIPFEA_THEME=light|dark|system
@@ -275,7 +295,12 @@ fn install_style(ctx: &egui::Context) {
     };
     v.extreme_bg_color = field_fill();
     v.override_text_color = Some(pal().text);
-    v.selection.bg_fill = pal().accent_light;
+    // 选中背景要和白底拉开差距：半透明色叠在浅灰底色上几乎看不出，直接用不透明的浅蓝/深蓝
+    v.selection.bg_fill = if dark() {
+        Color32::from_rgb(0x2C, 0x48, 0x78)
+    } else {
+        Color32::from_rgb(0xBF, 0xD3, 0xFF)
+    };
     v.selection.stroke = Stroke::new(1.0_f32, pal().accent);
     v.widgets.noninteractive.bg_fill = card_fill();
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, pal().border);
@@ -2252,14 +2277,14 @@ fn labeled_field(ui: &mut egui::Ui, label: &str, value: &mut String) {
             .stroke(stroke)
             .rounding(Rounding::same(7.0))
             .show(ui, |ui| {
-                ui.add_sized(
-                    [ui.available_width(), 32.0],
+                ui.add(
                     egui::TextEdit::singleline(value)
                         .id(id)
                         .frame(false)
                         .font(TextStyle::Monospace)
                         .desired_width(f32::INFINITY)
-                        .margin(Margin::symmetric(9.0, 6.0)),
+                        .margin(Margin::symmetric(9.0, 7.0))
+                        .vertical_align(Align::Center),
                 );
             });
     });
