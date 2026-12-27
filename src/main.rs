@@ -64,6 +64,8 @@ struct Palette {
     border: Color32,
     /// 侧栏与状态栏的分界线（比 border 更淡、半透明，叠在云母上不突兀）
     divider: Color32,
+    /// 矢量示意图里的十字轴线（浅色下要比 border 深，否则在白底上看不见）
+    diagram_axis: Color32,
     field_bg: Color32,
     readonly_bg: Color32,
     field_border: Color32,
@@ -89,6 +91,7 @@ const LIGHT_PAL: Palette = Palette {
     pane: Color32::from_rgb(0xFF, 0xFF, 0xFF),
     border: Color32::from_rgb(0xE2, 0xE7, 0xF0),
     divider: Color32::from_rgba_premultiplied(0xAC, 0xB2, 0xBC, 0xD0),
+    diagram_axis: Color32::from_rgb(0xC5, 0xD0, 0xE2),
     field_bg: Color32::from_rgb(0xF2, 0xF5, 0xFA),
     readonly_bg: Color32::from_rgb(0xEF, 0xF3, 0xF9),
     field_border: Color32::from_rgb(0xC2, 0xCE, 0xE2),
@@ -113,6 +116,7 @@ const DARK_PAL: Palette = Palette {
     pane: Color32::from_rgb(0x10, 0x12, 0x16),
     border: Color32::from_rgb(0x2A, 0x30, 0x39),
     divider: Color32::from_rgba_premultiplied(0x2D, 0x33, 0x3D, 0xC0),
+    diagram_axis: Color32::from_rgb(0x3A, 0x43, 0x4F),
     field_bg: Color32::from_rgb(0x23, 0x28, 0x30),
     readonly_bg: Color32::from_rgb(0x1F, 0x24, 0x2B),
     field_border: Color32::from_rgb(0x3A, 0x42, 0x4D),
@@ -2544,7 +2548,13 @@ fn draw_force_diagram(ui: &mut egui::Ui, force: f64, angle: f64, valid: bool) {
         })
         .inner;
     let rect = resp.rect;
+    // 浅色下 field_bg 与卡片白几乎同色，光靠底色看不出这块区域，所以补一圈描边
     p.rect_filled(rect, Rounding::same(9.0), field_fill());
+    p.rect_stroke(
+        rect,
+        Rounding::same(9.0),
+        Stroke::new(1.0_f32, pal().field_border),
+    );
 
     let show = valid && force > 0.0;
     let (fx, fy) = if show {
@@ -2588,14 +2598,14 @@ fn draw_force_diagram(ui: &mut egui::Ui, force: f64, angle: f64, valid: bool) {
             pos2(rect.left() + 12.0, origin.y),
             pos2(rect.right() - 12.0, origin.y),
         ],
-        Stroke::new(1.0_f32, pal().border),
+        Stroke::new(1.0_f32, pal().diagram_axis),
     );
     p.line_segment(
         [
             pos2(origin.x, rect.top() + 12.0),
             pos2(origin.x, rect.bottom() - 12.0),
         ],
-        Stroke::new(1.0_f32, pal().border),
+        Stroke::new(1.0_f32, pal().diagram_axis),
     );
 
     if !show {
