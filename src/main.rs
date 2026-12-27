@@ -13,7 +13,7 @@ use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, FontFamily, FontId, Layout, Margin, Pos2, Rect,
     Response, RichText, Rounding, Sense, Shape, Stroke, TextStyle, Vec2,
 };
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use toolbox_core as logic;
 
 // ==================== 主题色 ====================
@@ -327,6 +327,10 @@ const AUTHOR: &str = "王岩浩";
 // 需要窗口本身是透明窗口、且界面各层填色带 alpha，云母才透得出来。
 // 开启失败（Win7/8/10、或系统禁止）时所有填色自动退回不透明版本，外观与旧版一致。
 static MICA: AtomicBool = AtomicBool::new(false);
+/// 云母重试计数：窗口创建与 App::new 之间有时序差，首帧可能枚举不到窗口
+static MICA_TRIES: AtomicU32 = AtomicU32::new(0);
+/// 启用之后还要「钉住」背景类型的帧计数（winit 显示窗口会把 DWM 属性冲掉）
+static MICA_KEEP: AtomicU32 = AtomicU32::new(0);
 
 #[inline]
 fn mica() -> bool {
@@ -570,7 +574,9 @@ struct App {
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        MICA.store(mica_backdrop::try_apply(), Ordering::Relaxed);
+        let first_try = mica_backdrop::try_apply(true);
+        diag(&format!("mica: 首次尝试 -> {first_try}"));
+        MICA.store(first_try, Ordering::Relaxed);
         install_fonts(&cc.egui_ctx);
         let mode = theme_from_env()
             .or_else(load_saved_theme)
@@ -1564,6 +1570,26 @@ impl eframe::App for App {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // 云母：winit 建窗与 App::new 之间有先后差，首帧枚举顶层窗口可能扑空，
+        // 那一次失败不该判死刑——前 40 次机会里继续重试，成功后重设深色属性并重绘
+        if !mica() {
+            let n = MICA_TRIES.fetch_add(1, Ordering::Relaxed);
+            if n < 40 && (n < 3 || n % 5 == 0) && mica_backdrop::try_apply(n == 0) {
+                MICA.store(true, Ordering::Relaxed);
+                mica_backdrop::set_dark(dark());
+                diag(&format!("mica: 第 {} 次重试成功，已启用", n));
+                ctx.request_repaint();
+            }
+        } else {
+            // 启用成功也没完：winit 真正 show 窗口、切换 DPI、系统主题刷新都可能把
+            // DWMWA_SYSTEMBACKDROP_TYPE 冲回 Default(0)。丢了以后窗口只剩透明玻璃，
+            // 后面的窗口会直接透出来（看着像"云母没了"），所以开头几十帧再补设几次。
+            let f = MICA_KEEP.fetch_add(1, Ordering::Relaxed);
+            if f < 90 && (f < 8 || f % 10 == 0) {
+                mica_backdrop::set_dark(dark());
+            }
+        }
+
         // 系统主题可能随时变（跟随系统模式），变了就重排配色
         let want_dark = resolve_dark(ctx);
         if want_dark != dark() {
@@ -2886,7 +2912,7 @@ fn install_diagnostics() {
 // ==================== Windows 11 云母背景（平台实现） ====================
 #[cfg(not(windows))]
 mod mica_backdrop {
-    pub fn try_apply() -> bool {
+    pub fn try_apply(_verbose: bool) -> bool {
         false
     }
     pub fn set_dark(_dark: bool) {}
@@ -2902,6 +2928,7 @@ mod mica_backdrop {
     #[link(name = "dwmapi")]
     extern "system" {
         fn DwmSetWindowAttribute(hwnd: isize, attr: u32, value: *const c_void, size: u32) -> i32;
+        fn DwmGetWindowAttribute(hwnd: isize, attr: u32, value: *mut c_void, size: u32) -> i32;
     }
 
     #[link(name = "user32")]
@@ -2925,6 +2952,13 @@ mod mica_backdrop {
 
     const DWMWCP_ROUND: u32 = 2;
     const DWMSBT_MAINWINDOW: u32 = 2; // Mica
+
+    /// 读回属性，用于确认「调用成功」之后系统是不是真的按 Mica 渲染
+    unsafe fn get_u32(hwnd: isize, attr: u32) -> Option<u32> {
+        let mut v: u32 = 0;
+        let hr = DwmGetWindowAttribute(hwnd, attr, &mut v as *mut u32 as *mut c_void, 4);
+        if hr == 0 { Some(v) } else { None }
+    }
 
     unsafe fn set_u32(hwnd: isize, attr: u32, value: u32) -> bool {
         DwmSetWindowAttribute(
@@ -2997,20 +3031,42 @@ mod mica_backdrop {
         }
     }
 
-    pub fn try_apply() -> bool {
+    pub fn try_apply(verbose: bool) -> bool {
         if std::env::var_os("SHIPFEA_NO_MICA").is_some() {
+            if verbose {
+                super::diag("mica: SHIPFEA_NO_MICA 已设置，按不透明处理");
+            }
             return false;
         }
-        let Some(hwnd) = find_window() else { return false };
+        let Some(hwnd) = find_window() else {
+            if verbose {
+                super::diag("mica: 未枚举到本进程顶层窗口");
+            }
+            return false;
+        };
         unsafe {
             // Win11 22H2+：系统背景类型 = Mica
             let mut ok = set_u32(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_MAINWINDOW);
+            if verbose {
+                super::diag(&format!("mica: hwnd={hwnd} DwmSetWindowAttribute(38, Mica) -> {ok}"));
+            }
             if !ok {
                 // Win11 21H2：旧属性，1 表示启用云母
                 ok = set_u32(hwnd, DWMWA_MICA_LEGACY, 1);
+                if verbose {
+                    super::diag(&format!("mica: 回退 1029 -> {ok}"));
+                }
             }
             if !ok {
                 return false;
+            }
+            // 读回确认：调用返回 S_OK 但系统透明效果被关掉时，这里会读不到 Mica
+            if verbose {
+                let back = get_u32(hwnd, DWMWA_SYSTEMBACKDROP_TYPE);
+                super::diag(&format!("mica: 读回 SYSTEMBACKDROP_TYPE -> {back:?}（期望 Some(2)）"));
+                if back.is_none() {
+                    super::diag("mica: 读回失败，常见原因是系统「设置-个性化-颜色-透明效果」被关闭，或窗口不在 DWM 合成中");
+                }
             }
             // 圆角（Win11）
             let _ = set_u32(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND);
