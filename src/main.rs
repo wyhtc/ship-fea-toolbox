@@ -626,7 +626,7 @@ fn line_fields(mode: usize) -> [LineFieldDef; 3] {
 fn line_hint(mode: usize) -> &'static str {
     match mode {
         0 => "把水线点换算到目标 Z 平面",
-        1 => "固定 X，点序自动反转",
+        1 => "固定 X，点序反转，Y 取半宽绝对值",
         _ => "固定 Y，X / Z 平移",
     }
 }
@@ -644,7 +644,6 @@ struct LineTab {
     raw: String,
     result: String,
     count: usize,
-    abs_y: bool,
 }
 
 impl LineTab {
@@ -659,7 +658,6 @@ impl LineTab {
             raw: String::new(),
             result: String::new(),
             count: 0,
-            abs_y: false,
         }
     }
 }
@@ -1515,21 +1513,6 @@ impl App {
                     labeled_field(&mut cols[i], defs[i].label, &mut tab.fields[i]);
                 }
             });
-            if mode == 1 {
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    let tab = &mut self.lines.tabs[mode];
-                    ui.checkbox(
-                        &mut tab.abs_y,
-                        RichText::new("输出 Y 取绝对值").size(13.0).color(pal().text),
-                    );
-                    ui.label(
-                        RichText::new("勾选后半宽统一为正向坐标，便于先建左舷再镜像")
-                            .size(11.5)
-                            .color(pal().faint),
-                    );
-                });
-            }
         });
 
         ui.add_space(10.0);
@@ -1546,8 +1529,13 @@ impl App {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
                     ui.label(RichText::new("原始坐标文本").size(14.5).color(pal().text));
+                    let pair = match mode {
+                        0 => "X= / Y=",
+                        1 => "Y= / Z=",
+                        _ => "X= / Z=",
+                    };
                     ui.label(
-                        RichText::new("每行一组 X= / Y=，表头、节点号等其他内容自动忽略")
+                        RichText::new(format!("每行一组 {pair}，表头、节点号等其他内容自动忽略"))
                             .size(12.0)
                             .color(pal().muted),
                     );
@@ -1565,14 +1553,15 @@ impl App {
             });
             ui.add_space(8.0);
             let tab = &mut self.lines.tabs[mode];
-            text_area(
-                ui,
-                &mut tab.raw,
-                input_text_h,
-                false,
-                "在此粘贴 PATRAN 端点坐标，每行一组 X= / Y=\n其他内容（表头、节点号、说明）会自动忽略",
-                "raw",
+            let ph = format!(
+                "在此粘贴 PATRAN 端点坐标，每行一组 {}\n其他内容（表头、节点号、说明）会自动忽略",
+                match mode {
+                    0 => "X= / Y=",
+                    1 => "Y= / Z=",
+                    _ => "X= / Z=",
+                }
             );
+            text_area(ui, &mut tab.raw, input_text_h, false, &ph, "raw");
         });
 
         ui.add_space(10.0);
@@ -1693,10 +1682,9 @@ impl App {
             }
 
             if !invalid {
-                let abs_y = tab.abs_y;
                 let result = match mode {
                     0 => logic::convert_waterline(&tab.raw, nums[0], nums[1], &texts[2]),
-                    1 => logic::convert_cross(&tab.raw, int_v, nums[1], nums[2], abs_y),
+                    1 => logic::convert_cross(&tab.raw, int_v, nums[1], nums[2]),
                     _ => logic::convert_longitudinal(&tab.raw, nums[0], nums[2], &texts[1]),
                 };
                 match result {
@@ -1711,8 +1699,8 @@ impl App {
                         } else {
                             format!("转换完成，共 {} 个点", count)
                         };
-                        if mode == 1 && abs_y {
-                            msg.push_str("，Y 已取绝对值");
+                        if mode == 1 {
+                            msg.push_str("，Y 已取半宽绝对值");
                         }
                         status = Some((msg, Tone::Ok));
                     }
@@ -1720,10 +1708,16 @@ impl App {
                         let tab = &mut self.lines.tabs[mode];
                         tab.result.clear();
                         tab.count = 0;
+                        let need = match mode {
+                            0 => "X= 与 Y=",
+                            1 => "Y= 与 Z=",
+                            _ => "X= 与 Z=",
+                        };
                         dialog = Some((
                             "未找到坐标".to_string(),
-                            "文本里没有同时包含 X= 与 Y= 的行，请检查粘贴内容，或点“填充示例”查看格式"
-                                .to_string(),
+                            format!(
+                                "文本里没有同时包含 {need} 的行，请检查粘贴内容，或点“填充示例”查看格式"
+                            ),
                         ));
                     }
                 }

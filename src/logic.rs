@@ -271,8 +271,8 @@ pub fn axis_value(line: &str, axis: char) -> Option<f64> {
     None
 }
 
-/// 逐行解析端点坐标：只保留同时含 `X=` 与 `Y=` 的行，其他内容忽略并计数。
-pub fn parse_points(raw: &str) -> Result<Parsed, ParseError> {
+/// 逐行解析一对轴坐标：只保留同时含 `a=` 与 `b=` 的行，其他内容忽略并计数。
+pub fn parse_axis_pair(raw: &str, a: char, b: char) -> Result<Parsed, ParseError> {
     let mut points = Vec::new();
     let mut skipped = 0usize;
     for line in raw.split('\n') {
@@ -280,7 +280,7 @@ pub fn parse_points(raw: &str) -> Result<Parsed, ParseError> {
         if line.is_empty() {
             continue;
         }
-        match (axis_value(line, 'X'), axis_value(line, 'Y')) {
+        match (axis_value(line, a), axis_value(line, b)) {
             (Some(x), Some(y)) => points.push((x, y)),
             _ => skipped += 1,
         }
@@ -292,6 +292,11 @@ pub fn parse_points(raw: &str) -> Result<Parsed, ParseError> {
         });
     }
     Ok(Parsed { points, skipped })
+}
+
+/// 逐行解析端点坐标：只保留同时含 `X=` 与 `Y=` 的行，其他内容忽略并计数。
+pub fn parse_points(raw: &str) -> Result<Parsed, ParseError> {
+    parse_axis_pair(raw, 'X', 'Y')
 }
 
 pub fn convert_waterline(
@@ -319,21 +324,19 @@ pub fn convert_cross(
     input_x: i64,
     offset_y: f64,
     offset_z: f64,
-    abs_y: bool,
 ) -> Result<Converted, ParseError> {
-    let mut parsed = parse_points(raw)?;
+    // 横剖面输入是 Y=（半宽）/ Z=（高度）成对出现
+    let mut parsed = parse_axis_pair(raw, 'Y', 'Z')?;
     parsed.points.reverse();
     Ok(Converted {
         skipped: parsed.skipped,
         lines: parsed
             .points
             .into_iter()
-            .map(|(x, y)| {
-                let mut new_y = -py_round(x + offset_y);
-                if abs_y {
-                    new_y = new_y.abs();
-                }
-                let new_z = py_round(y + offset_z);
+            .map(|(y, z)| {
+                // 横剖面固定输出半宽：Y 一律取绝对值（正向），便于先建左舷后镜像
+                let new_y = py_round(y + offset_y).abs();
+                let new_z = py_round(z + offset_z);
                 format!("[{} {} {}]", input_x, fmt_num(new_y), fmt_num(new_z))
             })
             .collect(),
@@ -346,14 +349,15 @@ pub fn convert_longitudinal(
     offset_z: f64,
     custom_y: &str,
 ) -> Result<Converted, ParseError> {
-    let Parsed { points, skipped } = parse_points(raw)?;
+    // 纵剖面输入是 X= / Z= 成对出现
+    let Parsed { points, skipped } = parse_axis_pair(raw, 'X', 'Z')?;
     Ok(Converted {
         skipped,
         lines: points
             .into_iter()
-            .map(|(x, y)| {
+            .map(|(x, z)| {
                 let new_x = py_round(x + offset_x);
-                let new_z = py_round(y + offset_z);
+                let new_z = py_round(z + offset_z);
                 format!("[{} {} {}]", fmt_num(new_x), custom_y, fmt_num(new_z))
             })
             .collect(),
@@ -420,17 +424,25 @@ mod tests {
     }
 
     #[test]
-    fn cross_reverses_and_negates() {
-        let raw = "X= 12.5 Y= 3400.0\nX= 18.0 Y= 3720.5";
-        let out = convert_cross(raw, 5, 0.0, 0.0, false).unwrap().lines;
-        assert_eq!(out, vec!["[5 -18 3720]", "[5 -12 3400]"]);
+    fn cross_reverses_and_takes_abs() {
+        let raw = "Y= 3400.0 Z= -18.2\nY= 3720.5 Z= -7.4";
+        let out = convert_cross(raw, 5, 0.0, 0.0).unwrap().lines;
+        assert_eq!(out, vec!["[5 3720 -7]", "[5 3400 -18]"]);
+    }
+
+    #[test]
+    fn cross_half_breadth_all_positive() {
+        // 右舷负半宽输入同样输出正向半宽，不需要保留原始符号
+        let raw = "Y= -3400.0 Z= 5.0\nY= 3400.0 Z= -5.0";
+        let out = convert_cross(raw, 5, 0.0, 0.0).unwrap().lines;
+        assert_eq!(out, vec!["[5 3400 -5]", "[5 3400 5]"]);
     }
 
     #[test]
     fn longitudinal_keeps_custom_y() {
-        let raw = "X= 3200.0 Y= 5.5\nX= 3460.0 Y= 6.2";
+        let raw = "X= 3200.0 Z= -2.4\nX= 3460.0 Z= -1.9";
         let out = convert_longitudinal(raw, 0.0, 0.0, "3").unwrap().lines;
-        assert_eq!(out, vec!["[3200 3 6]", "[3460 3 6]"]);
+        assert_eq!(out, vec!["[3200 3 -2]", "[3460 3 -2]"]);
     }
 
     #[test]
