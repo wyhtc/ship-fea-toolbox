@@ -209,9 +209,10 @@ fn parse_theme(v: &str) -> Option<ThemeMode> {
 /// exe 目录和用户配置目录都可能存在 ini（用户换目录放新版 exe 时旧文件会留在原处），
 /// 所以不按顺序取第一个命中，而是取修改时间最新的那个，避免被旧文件压住；
 /// theme 与 mode 各自独立取最新，旧版 ini 只有 theme= 一行也能正常读。
-fn load_saved_settings() -> (Option<ThemeMode>, Option<u32>) {
+fn load_saved_settings() -> (Option<ThemeMode>, Option<u32>, Option<bool>) {
     let mut best_theme: Option<(std::time::SystemTime, ThemeMode, std::path::PathBuf)> = None;
     let mut best_mode: Option<(std::time::SystemTime, u32, std::path::PathBuf)> = None;
+    let mut best_top: Option<(std::time::SystemTime, bool, std::path::PathBuf)> = None;
     for p in settings_paths() {
         let Ok(text) = std::fs::read_to_string(&p) else {
             continue;
@@ -234,6 +235,15 @@ fn load_saved_settings() -> (Option<ThemeMode>, Option<u32>) {
                         best_mode = Some((mtime, m, p.clone()));
                     }
                 }
+            } else if let Some(v) = line.strip_prefix("top=") {
+                let t = v.trim();
+                let on = t == "1" || t.eq_ignore_ascii_case("true");
+                let off = t == "0" || t.eq_ignore_ascii_case("false");
+                if on || off {
+                    if best_top.as_ref().map_or(true, |(t, _, _)| mtime > *t) {
+                        best_top = Some((mtime, on, p.clone()));
+                    }
+                }
             }
         }
     }
@@ -245,7 +255,11 @@ fn load_saved_settings() -> (Option<ThemeMode>, Option<u32>) {
         diag(&format!("settings: 记住的背景模式 {m} <- {}", p.display()));
         m
     });
-    (theme, mode)
+    let top = best_top.map(|(_, t, p)| {
+        diag(&format!("settings: 记住的置顶 {} <- {}", if t { "开" } else { "关" }, p.display()));
+        t
+    });
+    (theme, mode, top)
 }
 
 /// 背景模式只接受 1..=MODE_COUNT，越界当没写过
@@ -260,12 +274,13 @@ fn parse_mode(v: &str) -> Option<u32> {
 
 /// 记住主题 + 背景模式：每个候选位置都写一份，失败静默（只记日志，不影响使用）。
 /// 写多份是为了下一次从别的目录启动（换目录放新版 exe）也能读回来。
-/// 注意是整文件覆盖，所以 theme= 和 mode= 必须一起写，不能只写一行，
-/// 否则点一次主题按钮就会把 mode 抹掉（反之亦然）。
+/// 注意是整文件覆盖，所以几个键必须一起写，不能只写一行，
+/// 否则点一次主题按钮就会把别的键抹掉（反之亦然）。
 fn save_settings() {
     let theme = theme_mode();
     let mode = mica_backdrop::current_mode();
-    let text = format!("theme={}\nmode={}\n", theme_key(theme), mode);
+    let top = if topmost() { 1 } else { 0 };
+    let text = format!("theme={}\nmode={}\ntop={}\n", theme_key(theme), mode, top);
     let mut written = false;
     for p in settings_paths() {
         if let Some(dir) = p.parent() {
@@ -273,9 +288,10 @@ fn save_settings() {
         }
         if std::fs::write(&p, &text).is_ok() {
             diag(&format!(
-                "settings: 已记住 theme={} mode={} -> {}",
+                "settings: 已记住 theme={} mode={} top={} -> {}",
                 theme_key(theme),
                 mode,
+                top,
                 p.display()
             ));
             written = true;
@@ -284,6 +300,25 @@ fn save_settings() {
     if !written {
         diag("settings: 记忆写入失败（目录不可写）");
     }
+}
+
+#[inline]
+fn topmost() -> bool {
+    TOPMOST.load(Ordering::Relaxed)
+}
+
+/// 设置窗口置顶并落盘。命令只在切换时发一次：每帧发会导致窗口不停重设 Z 序，
+/// 看着像闪烁，也会一直抢焦点层。
+fn set_topmost(ctx: &egui::Context, on: bool) {
+    TOPMOST.store(on, Ordering::Relaxed);
+    ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(if on {
+        egui::WindowLevel::AlwaysOnTop
+    } else {
+        egui::WindowLevel::Normal
+    }));
+    diag(&format!("topmost: {}", if on { "开" } else { "关" }));
+    save_settings();
+    ctx.request_repaint();
 }
 
 /// 环境变量预设：SHIPFEA_THEME=light|dark|system
@@ -399,6 +434,9 @@ static MICA_TRIES: AtomicU32 = AtomicU32::new(0);
 static MICA_KEEP: AtomicU32 = AtomicU32::new(0);
 /// 复查系统「透明效果」开关的帧计数（约每秒一次）
 static MICA_POLL: AtomicU32 = AtomicU32::new(0);
+/// 窗口置顶（always on top）：状态 + 首帧是否已恢复过
+static TOPMOST: AtomicBool = AtomicBool::new(false);
+static TOPMOST_INITED: AtomicBool = AtomicBool::new(false);
 
 #[inline]
 fn mica() -> bool {
@@ -683,8 +721,11 @@ impl App {
             diag(&format!("gl: 窗口帧缓冲 ALPHA_BITS={bits}（云母需要 > 0）"));
         }
         // 先恢复上次记住的背景模式（必须在首次 try_apply 之前，否则会被初始化成 1）
-        let (saved_theme, saved_mode) = load_saved_settings();
+        let (saved_theme, saved_mode, saved_top) = load_saved_settings();
         mica_backdrop::restore_mode(saved_mode);
+        if let Some(t) = saved_top {
+            TOPMOST.store(t, Ordering::Relaxed);
+        }
         let first_try = mica_backdrop::try_apply(true);
         diag(&format!("mica: 首次尝试 -> {first_try}"));
         install_fonts(&cc.egui_ctx);
@@ -949,6 +990,36 @@ impl App {
                                 .color(pal().accent),
                         );
                     });
+                ui.add_space(8.0);
+                // 置顶开关：和版本徽标同一排，开了是实底高亮，关着是浅底
+                let on = topmost();
+                let (bg, fg) = if on {
+                    (pal().accent, egui::Color32::WHITE)
+                } else {
+                    (pal().accent_light, pal().accent)
+                };
+                let resp = egui::Frame::none()
+                    .fill(bg)
+                    .rounding(Rounding::same(6.0))
+                    .inner_margin(Margin::symmetric(10.0, 4.0))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(if on { "已置顶" } else { "置顶" })
+                                .size(12.0)
+                                .color(fg),
+                        );
+                    })
+                    .response
+                    .interact(egui::Sense::click());
+                let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                if resp.clicked() {
+                    let next = !on;
+                    set_topmost(ui.ctx(), next);
+                    let msg = format!("窗口置顶：{}", if next { "开" } else { "关" });
+                    self.switch_hint = msg.clone();
+                    self.switch_hint_at = ui.ctx().input(|i| i.time);
+                    self.set_status(msg, Tone::Ok);
+                }
             });
         });
     }
@@ -1736,6 +1807,24 @@ impl eframe::App for App {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // 置顶：启动时按记忆恢复一次。命令只在切换时发，别每帧发（会不停重设 Z 序）。
+        if !TOPMOST_INITED.swap(true, Ordering::Relaxed) && topmost() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                egui::WindowLevel::AlwaysOnTop,
+            ));
+            diag("topmost: 恢复置顶");
+        }
+
+        // Ctrl+T：开关窗口置顶
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::T)) {
+            let on = !topmost();
+            set_topmost(ctx, on);
+            let msg = format!("窗口置顶：{}", if on { "开" } else { "关" });
+            self.switch_hint = msg.clone();
+            self.switch_hint_at = ctx.input(|i| i.time);
+            self.set_status(msg, Tone::Ok);
+        }
+
         // 云母：winit 建窗与 App::new 之间有先后差，首帧枚举顶层窗口可能扑空，
         // 那一次失败不该判死刑——前 40 次机会里继续重试，成功后重设深色属性并重绘
         if !mica() {
