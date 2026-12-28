@@ -46,6 +46,21 @@ dwmapi 走手写 FFI（不引 `windows-sys`），因为主线用的是 rustc 1.7
 窗口句柄用 `EnumWindows` + `GetWindowThreadProcessId` 找本进程窗口：优先类名 `Window Class`
 （winit 默认），跳过事件循环内部的 `Winit Thread Event Target`，都不匹配时取第一个本进程顶层窗口兜底。
 
+## 档位记忆（v1.0.33）
+
+背景模式（1–4）和主题一样写进 `ship_fea_toolbox.ini` / `%APPDATA%\ShipFEAToolbox\settings.ini`：
+
+```
+theme=dark
+mode=3
+```
+
+- 点主题按钮、按 F10 切档都会立刻整份重写这两行（整文件覆盖，所以两行必须一起写，只写一行会把另一个键抹掉）；
+- 启动时 `restore_mode()` 把记住的档塞进 `MODE`，必须在首次 `try_apply()` 之前调用，否则会被初始化成 1；
+- `SHIPFEA_MICA_MODE=1..4` 环境变量优先级最高，用来临时压过记忆值；
+- 读的时候 theme 与 mode 各自按 mtime 取最新那份文件，旧版只有 `theme=` 一行也能正常读，mode 缺省为 1（不透明）；
+- 记住的档若因系统条件（build < 22000、透明效果关闭）实际不生效，状态栏显示的是"实际生效值"，不是记住值。
+
 ## 行为与开关
 
 - Win7 / Win8 / Win10：`RtlGetVersion` 的 build < 22000，直接不启用，`MICA=false`，

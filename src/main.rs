@@ -205,11 +205,13 @@ fn parse_theme(v: &str) -> Option<ThemeMode> {
     }
 }
 
-/// 读上次记住的主题。
+/// 读上次记住的设置（主题 + 背景模式）。
 /// exe 目录和用户配置目录都可能存在 ini（用户换目录放新版 exe 时旧文件会留在原处），
-/// 所以不按顺序取第一个命中，而是取修改时间最新的那个，避免被旧文件压住。
-fn load_saved_theme() -> Option<ThemeMode> {
-    let mut best: Option<(std::time::SystemTime, ThemeMode, std::path::PathBuf)> = None;
+/// 所以不按顺序取第一个命中，而是取修改时间最新的那个，避免被旧文件压住；
+/// theme 与 mode 各自独立取最新，旧版 ini 只有 theme= 一行也能正常读。
+fn load_saved_settings() -> (Option<ThemeMode>, Option<u32>) {
+    let mut best_theme: Option<(std::time::SystemTime, ThemeMode, std::path::PathBuf)> = None;
+    let mut best_mode: Option<(std::time::SystemTime, u32, std::path::PathBuf)> = None;
     for p in settings_paths() {
         let Ok(text) = std::fs::read_to_string(&p) else {
             continue;
@@ -219,41 +221,68 @@ fn load_saved_theme() -> Option<ThemeMode> {
             .and_then(|m| m.modified())
             .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
         for line in text.lines() {
-            if let Some(v) = line.trim().strip_prefix("theme=") {
+            let line = line.trim();
+            if let Some(v) = line.strip_prefix("theme=") {
                 if let Some(m) = parse_theme(v) {
-                    let newer = match &best {
-                        Some((t, _, _)) => mtime > *t,
-                        None => true,
-                    };
-                    if newer {
-                        best = Some((mtime, m, p.clone()));
+                    if best_theme.as_ref().map_or(true, |(t, _, _)| mtime > *t) {
+                        best_theme = Some((mtime, m, p.clone()));
                     }
                 }
-                break;
+            } else if let Some(v) = line.strip_prefix("mode=") {
+                if let Some(m) = parse_mode(v) {
+                    if best_mode.as_ref().map_or(true, |(t, _, _)| mtime > *t) {
+                        best_mode = Some((mtime, m, p.clone()));
+                    }
+                }
             }
         }
     }
-    best.map(|(_, m, p)| {
+    let theme = best_theme.map(|(_, m, p)| {
         diag(&format!("settings: 记住的主题 {} <- {}", theme_key(m), p.display()));
         m
-    })
+    });
+    let mode = best_mode.map(|(_, m, p)| {
+        diag(&format!("settings: 记住的背景模式 {m} <- {}", p.display()));
+        m
+    });
+    (theme, mode)
 }
 
-/// 记住主题：每个候选位置都写一份，失败静默（只记日志，不影响使用）。
+/// 背景模式只接受 1..=MODE_COUNT，越界当没写过
+fn parse_mode(v: &str) -> Option<u32> {
+    let m: u32 = v.trim().parse().ok()?;
+    if (1..=mica_backdrop::MODE_COUNT).contains(&m) {
+        Some(m)
+    } else {
+        None
+    }
+}
+
+/// 记住主题 + 背景模式：每个候选位置都写一份，失败静默（只记日志，不影响使用）。
 /// 写多份是为了下一次从别的目录启动（换目录放新版 exe）也能读回来。
-fn save_theme(mode: ThemeMode) {
+/// 注意是整文件覆盖，所以 theme= 和 mode= 必须一起写，不能只写一行，
+/// 否则点一次主题按钮就会把 mode 抹掉（反之亦然）。
+fn save_settings() {
+    let theme = theme_mode();
+    let mode = mica_backdrop::current_mode();
+    let text = format!("theme={}\nmode={}\n", theme_key(theme), mode);
     let mut written = false;
     for p in settings_paths() {
         if let Some(dir) = p.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        if std::fs::write(&p, format!("theme={}\n", theme_key(mode))).is_ok() {
-            diag(&format!("settings: 主题已记住 -> {}", p.display()));
+        if std::fs::write(&p, &text).is_ok() {
+            diag(&format!(
+                "settings: 已记住 theme={} mode={} -> {}",
+                theme_key(theme),
+                mode,
+                p.display()
+            ));
             written = true;
         }
     }
     if !written {
-        diag("settings: 主题记忆写入失败（目录不可写）");
+        diag("settings: 记忆写入失败（目录不可写）");
     }
 }
 
@@ -653,12 +682,13 @@ impl App {
             };
             diag(&format!("gl: 窗口帧缓冲 ALPHA_BITS={bits}（云母需要 > 0）"));
         }
+        // 先恢复上次记住的背景模式（必须在首次 try_apply 之前，否则会被初始化成 1）
+        let (saved_theme, saved_mode) = load_saved_settings();
+        mica_backdrop::restore_mode(saved_mode);
         let first_try = mica_backdrop::try_apply(true);
         diag(&format!("mica: 首次尝试 -> {first_try}"));
         install_fonts(&cc.egui_ctx);
-        let mode = theme_from_env()
-            .or_else(load_saved_theme)
-            .unwrap_or(ThemeMode::System);
+        let mode = theme_from_env().or(saved_theme).unwrap_or(ThemeMode::System);
         set_theme_mode(mode);
         cc.egui_ctx.set_theme(match mode {
             ThemeMode::Light => egui::ThemePreference::Light,
@@ -776,7 +806,7 @@ impl App {
                         ui.add_space(16.0);
                         if let Some(m) = theme_switch(ui, theme_mode()) {
                             apply_theme_mode(ctx, m);
-                            save_theme(m);
+                            save_settings();
                             let name = match m {
                                 ThemeMode::Light => "浅色",
                                 ThemeMode::Dark => "深色",
@@ -1734,6 +1764,8 @@ impl eframe::App for App {
             install_style(ctx);
             let m = mica_backdrop::current_mode();
             diag(&format!("mica: 手动切到模式 {m}，透出={on}"));
+            // 切完立刻落盘：下次启动直接用这一档
+            save_settings();
             let msg = format!("背景模式 {m} · {}", if on { "半透明" } else { "不透明" });
             self.switch_hint = msg.clone();
             self.switch_hint_at = ctx.input(|i| i.time);
@@ -3098,6 +3130,8 @@ fn install_diagnostics() {
 // ==================== Windows 11 云母背景（平台实现） ====================
 #[cfg(not(windows))]
 mod mica_backdrop {
+    pub const MODE_COUNT: u32 = 4;
+    pub fn restore_mode(_saved: Option<u32>) {}
     pub fn try_apply(_verbose: bool) -> bool {
         false
     }
@@ -3229,7 +3263,7 @@ mod mica_backdrop {
     /// 当前模式（1..6），默认 1
     /// 四档，编号即显示编号，默认 1：
     /// 1 不透明（默认、浅色下最适合阅读）、2 Mica、3 系统 Acrylic、4 未文档化亚克力
-    const MODE_COUNT: u32 = 4;
+    pub const MODE_COUNT: u32 = 4;
     static MODE: AtomicU32 = AtomicU32::new(1);
     /// 起始模式只定一次：之前 try_apply 每次都把 MODE 写回 1，
     /// 导致 F10 循环永远在 1→2→1→2 之间打转（看起来"只有两个模式"）。
@@ -3469,6 +3503,17 @@ mod mica_backdrop {
         }
     }
 
+    /// 启动时把 ini 里记住的背景模式塞进来，必须在首次 try_apply 之前调用。
+    /// 越界或没记住则保持默认 1（不透明）。
+    pub fn restore_mode(saved: Option<u32>) {
+        if let Some(m) = saved {
+            if (1..=MODE_COUNT).contains(&m) {
+                MODE.store(m, Ordering::Relaxed);
+                super::diag(&format!("mica: 恢复记住的背景模式 {m}"));
+            }
+        }
+    }
+
     pub fn current_mode() -> u32 {
         let m = MODE.load(Ordering::Relaxed);
         if (1..=MODE_COUNT).contains(&m) {
@@ -3577,7 +3622,8 @@ mod mica_backdrop {
         }
         // 起始模式只在第一次调用时确定，之后由 F10 / 环境变量自行维护
         if !MODE_INITED.swap(true, Ordering::Relaxed) {
-            MODE.store(1, Ordering::Relaxed);
+            // 不在这里强写 1：restore_mode 已经把 ini 里记住的档塞进来了（没记住时仍是 1），
+            // 环境变量 SHIPFEA_MICA_MODE 优先级最高，用来临时压过记忆值。
             if let Ok(v) = std::env::var("SHIPFEA_MICA_MODE") {
                 if let Ok(m) = v.trim().parse::<u32>() {
                     if (1..=MODE_COUNT).contains(&m) {
