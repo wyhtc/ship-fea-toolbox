@@ -1040,8 +1040,10 @@ impl App {
                 labeled_field(&mut cols[1], "与水平线夹角 θ（°）", &mut st.angle);
             });
             ui.add_space(10.0);
+            // 同球扁钢页的腐蚀扣除行：标签单独一行落在标签列，按钮另起一行与输入框左边缘对齐
+            ui.label(RichText::new("常用角度").size(12.0).color(pal().muted));
+            ui.add_space(5.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("常用角度").size(11.5).color(pal().faint));
                 for a in [0, 15, 30, 45, 60, 90] {
                     if chip(ui, &format!("{}°", a)) {
                         st.angle = format!("{}", a);
@@ -1308,14 +1310,16 @@ impl App {
                 labeled_field(&mut cols[1], "腹板厚度 t'w（mm）", &mut st.t);
             });
             ui.add_space(7.0);
+            // 标签单独一行，与上面「球扁钢高度」标签落在同一条左对齐线；
+            // 三个胶囊另起一行，与输入框左边缘对齐（原来挤成一行，标签和胶囊都找不到参照）
+            ui.label(
+                RichText::new("腐蚀扣除方式（作用于 t1 / t2）")
+                    .size(12.0)
+                    .color(pal().muted),
+            );
+            ui.add_space(5.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                ui.label(
-                    RichText::new("腐蚀扣除方式（作用于 t1 / t2）")
-                        .size(11.5)
-                        .color(pal().faint),
-                );
-                ui.add_space(2.0);
                 let modes = [
                     logic::CorrosionMode::None,
                     logic::CorrosionMode::Mooring,
