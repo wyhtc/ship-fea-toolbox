@@ -513,14 +513,14 @@ const UI_FONT: &[u8] = include_bytes!("../assets/font_shipfea.otf");
 const PAGES: [&str; 5] = [
     "线型坐标提取",
     "球扁钢等效",
-    "板厚计算",
+    "锚泊板厚计算",
     "分力计算器",
     "螺栓有效面积",
 ];
 const PAGE_SUBS: [&str; 5] = [
     "PATRAN 水线面 / 横剖面 / 纵剖面坐标批量换算",
     "球扁钢按 CSR 规则等效为角钢，直接给出建模尺寸",
-    "按锚泊腐蚀余量折算净板厚",
+    "锚泊工况的腐蚀余量折算净板厚",
     "按夹角把合力分解为水平 / 垂直分力",
     "常用粗牙螺纹的有效直径与螺纹处有效面积",
 ];
@@ -1130,7 +1130,7 @@ impl App {
         }
     }
 
-    // ---------- 页 2：板厚计算 ----------
+    // ---------- 页 2：锚泊板厚计算 ----------
     fn page_plate(&mut self, ui: &mut egui::Ui) {
         let res = logic::parse_f64(&self.plate.t).and_then(logic::plate_thickness);
         let mut copied = false;
@@ -1140,17 +1140,18 @@ impl App {
                 ui,
                 "输入参数",
                 Some("输入锚泊校核用原始板厚，按腐蚀余量折算净板厚"),
-                None,
+                Some(
+                    RichText::new("例：t=14 时 t_c=1.90、t_net=12.10")
+                        .size(12.0)
+                        .color(pal().muted)
+                        .into(),
+                ),
             );
             ui.add_space(10.0);
+            // 示例挪到标题行右端，与「计算结果」卡的 t_net = t − t_c 同一条右对齐线，
+            // 输入区只留输入框，不再有悬在标签与输入框之间的半行小字
             ui.columns(2, |cols| {
                 labeled_field(&mut cols[0], "板厚 t（mm）", &mut self.plate.t);
-                cols[1].add_space(24.0);
-                cols[1].label(
-                    RichText::new("例：14 → t_c 1.90、t_net 12.10")
-                        .size(11.5)
-                        .color(pal().faint),
-                );
             });
         });
 

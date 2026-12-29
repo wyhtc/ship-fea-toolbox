@@ -1,10 +1,10 @@
-# 船舶有限元工具箱 v1.0.38
+# 船舶有限元工具箱 v1.0.39
 
 把日常做锚系泊 / 舵系 / 基座结构校核时零散用到的几个小工具合并成了一个 Windows 程序，Rust + egui 原生实现，单文件、不联网、不写注册表。
 
 ## 下载
 
-预编译 Windows 单文件：[Releases](https://github.com/wyhtc/ship-fea-toolbox/releases) → `ship-fea-toolbox-v1.0.38-windows-x64.exe`（文件名带版本号，便于区分在用版本）。
+预编译 Windows 单文件：[Releases](https://github.com/wyhtc/ship-fea-toolbox/releases) → `ship-fea-toolbox-v1.0.39-windows-x64.exe`（文件名带版本号，便于区分在用版本）。
 
 支持 Windows 7 SP1 / 8.1 / 10 / 11（x64）。Win7 兼容构建用 rustc 1.77.2 + 静态 CRT，导入表只依赖 Win7 自带 DLL，细节见 [docs/WIN7.md](docs/WIN7.md)。
 
@@ -19,7 +19,7 @@
 | --- | --- | --- |
 | 线型坐标提取 | PATRAN 水线面 / 横剖面 / 纵剖面坐标批量换算 | Ctrl+1 |
 | 球扁钢等效 | 球扁钢按 CSR / BV 规则等效为角钢，t1 / t2 可按三种方式扣腐蚀 | Ctrl+2 |
-| 板厚计算 | 按锚泊腐蚀余量折算净板厚，附常用板厚速查 | Ctrl+3 |
+| 锚泊板厚计算 | 按锚泊腐蚀余量折算净板厚，附常用板厚速查 | Ctrl+3 |
 | 分力计算器 | 合力按角度分解为水平、垂直分力，附矢量示意图 | Ctrl+4 |
 | 螺栓有效面积 | 常用粗牙螺纹的有效直径 de 与螺纹处有效面积 Ae 对照表 | Ctrl+5 |
 
@@ -99,7 +99,7 @@ H  = hw + tf
 ## 文件
 
 ```
-船舶有限元工具箱_v1.0.38.exe   直接双击运行，无需安装、无运行库依赖
+船舶有限元工具箱_v1.0.39.exe   直接双击运行，无需安装、无运行库依赖
 src/main.rs                   界面与绘制
 src/logic.rs                  五个模块的纯计算逻辑 + 单元测试
 assets/                       字体子集、应用图标
