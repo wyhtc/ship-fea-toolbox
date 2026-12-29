@@ -497,12 +497,12 @@ const APP_ICON_SIZE: u32 = 256;
 /// 界面整体缩放：14 pt 正文 × 1.15 ≈ 16 pt 观感，可用 SHIPFEA_ZOOM 覆盖
 const ZOOM_DEFAULT: f32 = 1.15;
 
-/// 按 1.15 倍排好的初始窗口尺寸（逻辑点），小屏会在首帧自动收窄
-// 默认窗口与最小窗口同一尺寸：1270×1050 刚好容纳球扁钢页三张卡片，
-// 再小就出滚动条，所以不允许缩到比这更小（v1.0.38）
+/// 按 1.15 倍排好的初始窗口尺寸（逻辑点）。1270×1050 刚好容纳球扁钢页三张卡片，
+/// 但 1080P 屏可用高度只有约 1008 逻辑点，装不下——所以首帧会按显示器可用区域自动收窄
 const WINDOW_SIZE: [f32; 2] = [1270.0, 1050.0];
-/// 最小可缩放尺寸 = 默认尺寸，保证任何一页都能整页显示、不出现滚动条
-const MIN_WINDOW_SIZE: [f32; 2] = WINDOW_SIZE;
+/// 最小可缩放尺寸：只留一个"布局不塌"的宽松下限（侧栏 + 两列输入 + 结果卡还排得开），
+/// 不再锁死成默认尺寸，否则 1080P 上收窄会被顶回去、窗口底边跑到屏幕外（v1.0.41 解除）
+const MIN_WINDOW_SIZE: [f32; 2] = [900.0, 600.0];
 
 /// 界面默认字体：思源黑体（Source Han Sans CN Medium 2.005）的子集，
 /// 只含界面用字（约 152 KB）。按 SIL OFL 1.1 修改：已重命名（不再带保留名 Source），
@@ -1915,19 +1915,22 @@ impl eframe::App for App {
             if let Some(ms) = ctx.input(|i| i.viewport().monitor_size) {
                 // monitor_size 是物理像素，InnerSize 要的是逻辑点（含 zoom）：直接拿物理值去比，
                 // 150%/200% 缩放下会算出一个比屏幕还大的"可用区域"，窗口底边跑到屏幕外。
-                // 最小尺寸已锁到 1270×1050，屏幕更小时只能保持最小尺寸（会稍微超出屏幕，日志留痕）
                 let ppp = ctx.pixels_per_point().max(0.5);
                 let ms_pt = egui::vec2(ms.x / ppp, ms.y / ppp);
                 let avail = egui::vec2(ms_pt.x - 40.0, ms_pt.y - 72.0);
                 let want = egui::vec2(WINDOW_SIZE[0], WINDOW_SIZE[1]);
-                if want.x > avail.x || want.y > avail.y {
+                let avail_clamped = egui::vec2(
+                    avail.x.max(MIN_WINDOW_SIZE[0]),
+                    avail.y.max(MIN_WINDOW_SIZE[1]),
+                );
+                if want.x > avail_clamped.x || want.y > avail_clamped.y {
                     let fit = egui::vec2(
-                        want.x.min(avail.x).max(MIN_WINDOW_SIZE[0]),
-                        want.y.min(avail.y).max(MIN_WINDOW_SIZE[1]),
+                        want.x.min(avail_clamped.x),
+                        want.y.min(avail_clamped.y),
                     );
                     ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(fit));
                     diag(&format!(
-                        "window: 显示器 {ms:?}（ppp={ppp:.2} → {ms_pt:?} 逻辑），可用 {avail:?}，窗口设为 {fit:?}（最小尺寸锁定）"
+                        "window: 显示器 {ms:?}（ppp={ppp:.2} → {ms_pt:?} 逻辑），可用 {avail:?}，窗口设为 {fit:?}（按显示器收窄）"
                     ));
                 }
             }
