@@ -498,7 +498,8 @@ const APP_ICON_SIZE: u32 = 256;
 const ZOOM_DEFAULT: f32 = 1.15;
 
 /// 按 1.15 倍排好的初始窗口尺寸（逻辑点），小屏会在首帧自动收窄
-const WINDOW_SIZE: [f32; 2] = [1270.0, 934.0];
+// 高度从 934 提到 1050：球扁钢页三张卡片能一次全显示，不必拉滚动条（v1.0.37）
+const WINDOW_SIZE: [f32; 2] = [1270.0, 1050.0];
 
 /// 界面默认字体：思源黑体（Source Han Sans CN Medium 2.005）的子集，
 /// 只含界面用字（约 152 KB）。按 SIL OFL 1.1 修改：已重命名（不再带保留名 Source），
@@ -1904,14 +1905,21 @@ impl eframe::App for App {
             install_style(ctx);
             ctx.request_repaint();
             if let Some(ms) = ctx.input(|i| i.viewport().monitor_size) {
-                let avail = egui::vec2(ms.x - 40.0, ms.y - 90.0);
+                // monitor_size 是物理像素，InnerSize 要的是逻辑点（含 zoom）：直接拿物理值去比，
+                // 150%/200% 缩放下会算出一个比屏幕还大的"可用区域"，窗口底边跑到屏幕外。
+                // 边距留 72 pt（标题栏 + 任务栏），球扁钢页整页约 860 pt，1080p/4K 都能整页放下（v1.0.37）
+                let ppp = ctx.pixels_per_point().max(0.5);
+                let ms_pt = egui::vec2(ms.x / ppp, ms.y / ppp);
+                let avail = egui::vec2(ms_pt.x - 40.0, ms_pt.y - 72.0);
                 let want = egui::vec2(WINDOW_SIZE[0], WINDOW_SIZE[1]);
                 if want.x > avail.x || want.y > avail.y {
                     ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
                         want.x.min(avail.x).max(1010.0),
                         want.y.min(avail.y).max(720.0),
                     )));
-                    diag(&format!("window: 显示器 {ms:?}，窗口收窄到 {avail:?}"));
+                    diag(&format!(
+                        "window: 显示器 {ms:?}（ppp={ppp:.2} → {ms_pt:?} 逻辑），窗口收窄到 {avail:?}"
+                    ));
                 }
             }
         }

@@ -16,11 +16,11 @@ BEGIN
             VALUE "Author",           "王岩浩"
             VALUE "BuildDate",        "2026-12-28"
             VALUE "FileDescription",  "船舶有限元工具箱（Rust 原生版）"
-            VALUE "FileVersion",      "1.0.36.0"
+            VALUE "FileVersion",      "1.0.37.0"
             VALUE "InternalName",     "ship_fea_toolbox"
-            VALUE "OriginalFilename", "船舶有限元工具箱_v1.0.36.exe"
+            VALUE "OriginalFilename", "船舶有限元工具箱_v1.0.37.exe"
             VALUE "ProductName",      "船舶有限元工具箱"
-            VALUE "ProductVersion",   "1.0.36.0"
+            VALUE "ProductVersion",   "1.0.37.0"
             VALUE "LegalCopyright",   "© 2026 王岩浩 · 仅供个人工程计算使用"
         END
     END
