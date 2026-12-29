@@ -1,10 +1,10 @@
-# 船舶有限元工具箱 v1.0.37
+# 船舶有限元工具箱 v1.0.38
 
 把日常做锚系泊 / 舵系 / 基座结构校核时零散用到的几个小工具合并成了一个 Windows 程序，Rust + egui 原生实现，单文件、不联网、不写注册表。
 
 ## 下载
 
-预编译 Windows 单文件：[Releases](https://github.com/wyhtc/ship-fea-toolbox/releases) → `ship-fea-toolbox-v1.0.37-windows-x64.exe`（文件名带版本号，便于区分在用版本）。
+预编译 Windows 单文件：[Releases](https://github.com/wyhtc/ship-fea-toolbox/releases) → `ship-fea-toolbox-v1.0.38-windows-x64.exe`（文件名带版本号，便于区分在用版本）。
 
 支持 Windows 7 SP1 / 8.1 / 10 / 11（x64）。Win7 兼容构建用 rustc 1.77.2 + 静态 CRT，导入表只依赖 Win7 自带 DLL，细节见 [docs/WIN7.md](docs/WIN7.md)。
 
@@ -90,7 +90,7 @@ H  = hw + tf
 
 - 顺序：`SHIPFEA_FONT` 指定字体 → 内嵌子集 → 系统字体（微软雅黑 / 等线 / 黑体 / 宋体）→ egui 自带字体
 - 换字体：`SHIPFEA_FONT=D:\Windows\Fonts\Deng.ttf`，`.ttc` 用 `路径#face索引`
-- 界面默认按 1.15 倍排（正文视觉约 16 px），窗口 1270×1050（球扁钢页可整页显示，无需滚动），小屏首帧自动收窄
+- 界面默认按 1.15 倍排（正文视觉约 16 px），窗口 1270×1050 且最小尺寸同样是 1270×1050（球扁钢页可整页显示，不出现滚动条；不再允许缩得更小）
 - 缩放可调：`SHIPFEA_ZOOM=1.25`（更大）/ `1.0`（回到原比例）
 - 加载前用 ab_glyph 解析校验，坏字体自动跳过，不会启动崩溃
 
@@ -99,7 +99,7 @@ H  = hw + tf
 ## 文件
 
 ```
-船舶有限元工具箱_v1.0.37.exe   直接双击运行，无需安装、无运行库依赖
+船舶有限元工具箱_v1.0.38.exe   直接双击运行，无需安装、无运行库依赖
 src/main.rs                   界面与绘制
 src/logic.rs                  五个模块的纯计算逻辑 + 单元测试
 assets/                       字体子集、应用图标
