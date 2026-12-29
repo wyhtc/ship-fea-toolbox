@@ -1221,11 +1221,17 @@ impl App {
                         if let Some(r) = logic::plate_thickness(*v) {
                             col.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 4.0;
-                                ui.label(
-                                    RichText::new(format!("t={:<3}", *v as i32))
-                                        .size(11.0)
-                                        .family(FontFamily::Monospace)
-                                        .color(pal().muted),
+                                // 已改用比例字宽的思源，这里靠定宽槽位对齐，不再靠字符补空格
+                                ui.allocate_ui_with_layout(
+                                    vec2(44.0, 16.0),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(format!("t={}", *v as i32))
+                                                .size(11.0)
+                                                .color(pal().muted),
+                                        );
+                                    },
                                 );
                                 ui.label(
                                     RichText::new(format!(
@@ -2098,12 +2104,12 @@ fn install_fonts(ctx: &egui::Context) {
         }
     }
     if let Some(list) = fonts.families.get_mut(&FontFamily::Monospace) {
-        // 等宽部分仍用 egui 自带的 Hack，中文按同样的顺序回落
-        let mut at = 1.min(list.len());
-        for name in &order {
-            list.insert(at.min(list.len()), name.clone());
-            at += 1;
-        }
+        // 数字也统一用思源：等宽族同样以 shipfea 打头，不再让 Hack 与中文字形混排
+        // （两套字形并排时数字会显宽扁、0 的圈口不一致，看着累）；Hack 留作子集缺字的兜底
+        let rest: Vec<String> = list.iter().filter(|n| !order.contains(*n)).cloned().collect();
+        let mut new_list = order.clone();
+        new_list.extend(rest);
+        *list = new_list;
     }
     ctx.set_fonts(fonts);
 
