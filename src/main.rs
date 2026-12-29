@@ -83,6 +83,11 @@ struct Palette {
     hover: Color32,
     green: Color32,
     teal: Color32,
+    /// 界面缩放滑块的轨道、刻度点、手柄填充与手柄描边
+    slider_track: Color32,
+    slider_tick: Color32,
+    slider_knob: Color32,
+    slider_knob_stroke: Color32,
     /// 弹窗遮罩
     scrim: Color32,
 }
@@ -110,6 +115,10 @@ const LIGHT_PAL: Palette = Palette {
     hover: Color32::from_rgb(0xE9, 0xEE, 0xF8),
     green: Color32::from_rgb(0x0F, 0xA9, 0x68),
     teal: Color32::from_rgb(0x0E, 0x9B, 0x8A),
+    slider_track: Color32::from_rgb(0xEB, 0xED, 0xF1),
+    slider_tick: Color32::from_rgb(0xD3, 0xD7, 0xDE),
+    slider_knob: Color32::WHITE,
+    slider_knob_stroke: Color32::from_rgb(0xDD, 0xE2, 0xEB),
     scrim: Color32::from_rgba_premultiplied(0, 0, 0, 40),
 };
 
@@ -136,6 +145,10 @@ const DARK_PAL: Palette = Palette {
     hover: Color32::from_rgb(0x24, 0x2A, 0x32),
     green: Color32::from_rgb(0x34, 0xC4, 0x8A),
     teal: Color32::from_rgb(0x2A, 0xB3, 0xA3),
+    slider_track: Color32::from_rgb(0x35, 0x3A, 0x42),
+    slider_tick: Color32::from_rgb(0x4E, 0x55, 0x5F),
+    slider_knob: Color32::WHITE,
+    slider_knob_stroke: Color32::from_rgb(0x59, 0x62, 0x6F),
     scrim: Color32::from_rgba_premultiplied(0, 0, 0, 130),
 };
 
@@ -209,10 +222,11 @@ fn parse_theme(v: &str) -> Option<ThemeMode> {
 /// exe 目录和用户配置目录都可能存在 ini（用户换目录放新版 exe 时旧文件会留在原处），
 /// 所以不按顺序取第一个命中，而是取修改时间最新的那个，避免被旧文件压住；
 /// theme 与 mode 各自独立取最新，旧版 ini 只有 theme= 一行也能正常读。
-fn load_saved_settings() -> (Option<ThemeMode>, Option<u32>, Option<bool>) {
+fn load_saved_settings() -> (Option<ThemeMode>, Option<u32>, Option<bool>, Option<u32>) {
     let mut best_theme: Option<(std::time::SystemTime, ThemeMode, std::path::PathBuf)> = None;
     let mut best_mode: Option<(std::time::SystemTime, u32, std::path::PathBuf)> = None;
     let mut best_top: Option<(std::time::SystemTime, bool, std::path::PathBuf)> = None;
+    let mut best_scale: Option<(std::time::SystemTime, u32, std::path::PathBuf)> = None;
     for p in settings_paths() {
         let Ok(text) = std::fs::read_to_string(&p) else {
             continue;
@@ -233,6 +247,13 @@ fn load_saved_settings() -> (Option<ThemeMode>, Option<u32>, Option<bool>) {
                 if let Some(m) = parse_mode(v) {
                     if best_mode.as_ref().map_or(true, |(t, _, _)| mtime > *t) {
                         best_mode = Some((mtime, m, p.clone()));
+                    }
+                }
+            } else if let Some(v) = line.strip_prefix("scale=") {
+                if let Ok(pct) = v.trim().parse::<u32>() {
+                    let pct = pct.clamp(SCALE_MIN_PCT, SCALE_MAX_PCT);
+                    if best_scale.as_ref().map_or(true, |(t, _, _)| mtime > *t) {
+                        best_scale = Some((mtime, pct, p.clone()));
                     }
                 }
             } else if let Some(v) = line.strip_prefix("top=") {
@@ -259,7 +280,11 @@ fn load_saved_settings() -> (Option<ThemeMode>, Option<u32>, Option<bool>) {
         diag(&format!("settings: 记住的置顶 {} <- {}", if t { "开" } else { "关" }, p.display()));
         t
     });
-    (theme, mode, top)
+    let scale = best_scale.map(|(_, v, p)| {
+        diag(&format!("settings: 记住的界面缩放 {v}% <- {}", p.display()));
+        v
+    });
+    (theme, mode, top, scale)
 }
 
 /// 背景模式只接受 1..=MODE_COUNT，越界当没写过
@@ -280,7 +305,14 @@ fn save_settings() {
     let theme = theme_mode();
     let mode = mica_backdrop::current_mode();
     let top = if topmost() { 1 } else { 0 };
-    let text = format!("theme={}\nmode={}\ntop={}\n", theme_key(theme), mode, top);
+    let scale = ui_scale_pct();
+    let text = format!(
+        "theme={}\nmode={}\ntop={}\nscale={}\n",
+        theme_key(theme),
+        mode,
+        top,
+        scale
+    );
     let mut written = false;
     for p in settings_paths() {
         if let Some(dir) = p.parent() {
@@ -288,10 +320,11 @@ fn save_settings() {
         }
         if std::fs::write(&p, &text).is_ok() {
             diag(&format!(
-                "settings: 已记住 theme={} mode={} top={} -> {}",
+                "settings: 已记住 theme={} mode={} top={} scale={} -> {}",
                 theme_key(theme),
                 mode,
                 top,
+                scale,
                 p.display()
             ));
             written = true;
@@ -497,12 +530,31 @@ const APP_ICON_SIZE: u32 = 256;
 /// 界面整体缩放：14 pt 正文 × 1.15 ≈ 16 pt 观感，可用 SHIPFEA_ZOOM 覆盖
 const ZOOM_DEFAULT: f32 = 1.15;
 
+/// 界面文字缩放（用户可调）：80% ~ 160%，步进 10%，默认 100% 就是 v1.0.42 的观感
+const SCALE_MIN_PCT: u32 = 80;
+const SCALE_MAX_PCT: u32 = 160;
+const SCALE_STEP_PCT: u32 = 10;
+const SCALE_DEFAULT_PCT: u32 = 100;
+/// 当前缩放百分比，记在 ini 的 scale= 行
+static UI_SCALE_PCT: AtomicU32 = AtomicU32::new(SCALE_DEFAULT_PCT);
+
+#[inline]
+fn ui_scale_pct() -> u32 {
+    UI_SCALE_PCT
+        .load(Ordering::Relaxed)
+        .clamp(SCALE_MIN_PCT, SCALE_MAX_PCT)
+}
+
 /// 按 1.15 倍排好的初始窗口尺寸（逻辑点）。1270×1050 刚好容纳球扁钢页三张卡片，
 /// 但 1080P 屏可用高度只有约 1008 逻辑点，装不下——所以首帧会按显示器可用区域自动收窄
 const WINDOW_SIZE: [f32; 2] = [1270.0, 1050.0];
-/// 最小可缩放尺寸：只留一个"布局不塌"的宽松下限（侧栏 + 两列输入 + 结果卡还排得开），
-/// 不再锁死成默认尺寸，否则 1080P 上收窄会被顶回去、窗口底边跑到屏幕外（v1.0.41 解除）
-const MIN_WINDOW_SIZE: [f32; 2] = [900.0, 600.0];
+/// 最小可缩放尺寸。宽度按实测定：球扁钢页"等效角钢参数 + 换算公式"两张卡并排时，
+/// 内容区宽度低于约 640 逻辑点就会互相压上去，所以窗口最小宽度取 1000（内容区约 756），留余量
+const MIN_WINDOW_SIZE: [f32; 2] = [1000.0, 600.0];
+/// 内容区最小宽度（逻辑点）：低于这个宽度就出横向滚动条，卡片不再叠在一起
+const PAGE_MIN_WIDTH: f32 = 700.0;
+/// 侧栏底部固定区（界面缩放 + 主题开关 + 几行小字）占的高度，导航列表要给它让出来
+const SIDEBAR_BOTTOM_H: f32 = 244.0;
 
 /// 界面默认字体：思源黑体（Source Han Sans CN Medium 2.005）的子集，
 /// 只含界面用字（约 152 KB）。按 SIL OFL 1.1 修改：已重命名（不再带保留名 Source），
@@ -704,6 +756,8 @@ struct App {
     /// 侧栏左下角的"最近一次切换"提示（F10 背景材质 / 主题）及其时间
     switch_hint: String,
     switch_hint_at: f64,
+    /// 界面缩放滑块上正在拖的百分比（松手才真正应用，拖动中界面不重排，避免鼠标与滑块互相追着跑）
+    scale_edit: u32,
 }
 
 impl App {
@@ -723,7 +777,10 @@ impl App {
             diag(&format!("gl: 窗口帧缓冲 ALPHA_BITS={bits}（云母需要 > 0）"));
         }
         // 先恢复上次记住的背景模式（必须在首次 try_apply 之前，否则会被初始化成 1）
-        let (saved_theme, saved_mode, saved_top) = load_saved_settings();
+        let (saved_theme, saved_mode, saved_top, saved_scale) = load_saved_settings();
+        if let Some(pct) = saved_scale {
+            UI_SCALE_PCT.store(pct, Ordering::Relaxed);
+        }
         mica_backdrop::restore_mode(saved_mode);
         if let Some(t) = saved_top {
             TOPMOST.store(t, Ordering::Relaxed);
@@ -756,6 +813,7 @@ impl App {
             status_top: 0.0,
             switch_hint: String::new(),
             switch_hint_at: 0.0,
+            scale_edit: ui_scale_pct(),
         }
     }
 
@@ -766,6 +824,24 @@ impl App {
 
     fn error(&mut self, title: &str, message: impl Into<String>) {
         self.dialog = Some((title.to_string(), message.into()));
+    }
+
+    /// 应用界面缩放：改 zoom → 重排样式 → 按新 zoom 重新给窗口定尺寸 → 落盘。
+    /// 只改 FontId 字号会让固定尺寸的自绘控件错位，所以走整体 zoom_factor。
+    fn apply_scale(&mut self, ctx: &egui::Context) {
+        let pct = self.scale_edit.clamp(SCALE_MIN_PCT, SCALE_MAX_PCT);
+        self.scale_edit = pct;
+        UI_SCALE_PCT.store(pct, Ordering::Relaxed);
+        ctx.set_zoom_factor(zoom_factor());
+        install_style(ctx);
+        // 只改缩放、不改窗口：窗口大小交给用户，缩放后字变大/变小、放不下的部分出滚动条。
+        // 跟随缩放去改窗口尺寸的话，跟着 ppp 换算容易和窗口管理器各算一套，窗口会跳成奇怪的尺寸
+        save_settings();
+        diag(&format!(
+            "scale: 界面缩放 {pct}%（zoom={:.2}）",
+            zoom_factor()
+        ));
+        self.set_status(format!("界面缩放：{pct}%"), Tone::Ok);
     }
 
     // ---------- 侧边栏 ----------
@@ -802,49 +878,169 @@ impl App {
                 });
                 ui.add_space(6.0);
 
-                for (i, title) in PAGES.iter().enumerate() {
-                    ui.horizontal(|ui| {
-                        ui.add_space(10.0);
-                        let w = ui.available_width() - 10.0;
-                        let (rect, resp) = ui.allocate_exact_size(vec2(w, 40.0), Sense::click());
-                        let selected = self.page == i;
-                        let fill = if selected {
-                            pal().accent_light
-                        } else if resp.hovered() {
-                            pal().hover
-                        } else {
-                            Color32::TRANSPARENT
-                        };
-                        if fill != Color32::TRANSPARENT {
-                            ui.painter().rect_filled(rect, Rounding::same(9.0), fill);
-                        }
-                        let color = if selected { pal().accent } else { pal().muted };
-                        let icon_rect = Rect::from_center_size(
-                            pos2(rect.left() + 22.0, rect.center().y),
-                            vec2(18.0, 18.0),
-                        );
-                        draw_icon(ui.painter(), icon_rect, ICONS[i], color);
-                        ui.painter().text(
-                            pos2(rect.left() + 40.0, rect.center().y),
-                            Align2::LEFT_CENTER,
-                            title,
-                            FontId::new(13.5, FontFamily::Proportional),
-                            if selected { pal().accent } else { pal().text },
-                        );
-                        if resp.hovered() {
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                        }
-                        if resp.clicked() && !selected {
-                            switch_to = Some(i);
+                // 导航列表放进可滚动的区域。界面放大或窗口压矮时，底部固定区（界面缩放、主题开关）
+                // 必须始终完整可见，否则导航项会被 bottom_up 的底部区顶上去、文字压在一起。
+                // 高度实在不够就逐级砍掉底部那几行小字：整页缩放到 200% 时侧栏逻辑高度只剩四百上下，
+                // 全留着必定重叠。
+                let full = ui.max_rect();
+                let avail_h = (full.bottom() - ui.cursor().min.y).max(120.0);
+                let side_level: u8 = if avail_h >= 520.0 {
+                    2
+                } else if avail_h >= 330.0 {
+                    1
+                } else {
+                    0
+                };
+                let bottom_h = match side_level {
+                    2 => SIDEBAR_BOTTOM_H,
+                    1 => 146.0,
+                    _ => 134.0,
+                };
+                // 窗口矮到极限时底部区不能把导航压没，按剩余空间再收一次
+                let bottom_h = bottom_h.min((avail_h - 80.0).max(60.0));
+                let nav_h = (avail_h - bottom_h - 8.0).max(72.0);
+
+                // 用固定高度的容器把导航区框住：ScrollArea 的内容高度会撑破 max_height，
+                // 若不框住，下面 bottom_up 的底部区只剩几十点、滑块会压到主题开关上。
+                ui.allocate_ui_with_layout(
+                    vec2(ui.available_width(), nav_h),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("nav_scroll")
+                    .max_height(nav_h)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        for (i, title) in PAGES.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.add_space(10.0);
+                                let w = ui.available_width() - 10.0;
+                                let (rect, resp) =
+                                    ui.allocate_exact_size(vec2(w, 40.0), Sense::click());
+                                let selected = self.page == i;
+                                let fill = if selected {
+                                    pal().accent_light
+                                } else if resp.hovered() {
+                                    pal().hover
+                                } else {
+                                    Color32::TRANSPARENT
+                                };
+                                if fill != Color32::TRANSPARENT {
+                                    ui.painter().rect_filled(rect, Rounding::same(9.0), fill);
+                                }
+                                let color = if selected { pal().accent } else { pal().muted };
+                                let icon_rect = Rect::from_center_size(
+                                    pos2(rect.left() + 22.0, rect.center().y),
+                                    vec2(18.0, 18.0),
+                                );
+                                draw_icon(ui.painter(), icon_rect, ICONS[i], color);
+                                ui.painter().text(
+                                    pos2(rect.left() + 40.0, rect.center().y),
+                                    Align2::LEFT_CENTER,
+                                    title,
+                                    FontId::new(13.5, FontFamily::Proportional),
+                                    if selected { pal().accent } else { pal().text },
+                                );
+                                if resp.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                if resp.clicked() && !selected {
+                                    switch_to = Some(i);
+                                }
+                            });
+                            ui.add_space(2.0);
                         }
                     });
-                    ui.add_space(2.0);
-                }
+                    },
+                );
 
-                ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-                    // bottom_up：先放的贴着底边。主题开关放最底部，两行提示在它上方
-                    // 底部留白 24，和左右 16 的边距视觉上对齐（状态栏分割线就在下面）
-                    ui.add_space(24.0);
+                // 底部区：框在面板底边往上 bottom_h 的矩形里，内部按 top_down 从上往下正常排。
+                // 不能用 bottom_up —— 里面的 horizontal 会向下展开，滑块底部会压到主题开关上。
+                let bottom_rect = Rect::from_min_max(
+                    pos2(full.left(), full.bottom() - bottom_h),
+                    full.max,
+                );
+                ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .max_rect(bottom_rect)
+                        .layout(Layout::top_down(Align::Min)),
+                    |ui| {
+                    // 上面几行小字只在侧栏够高时显示（缩到 160% 或窗口压矮时会挤成一团）
+                    if side_level >= 2 {
+                        ui.horizontal(|ui| {
+                            ui.add_space(16.0);
+                            ui.label(
+                                RichText::new("单文件 · 无运行库依赖")
+                                    .size(10.5)
+                                    .color(pal().faint),
+                            );
+                        });
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(16.0);
+                            ui.label(RichText::new("Ctrl+1…5 切换模块").size(10.5).color(pal().faint));
+                        });
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(16.0);
+                            let m = mica_backdrop::current_mode();
+                            let now = ctx.input(|i| i.time);
+                            let fresh = !hint_text.is_empty() && (now - hint_at) < 5.0;
+                            if fresh {
+                                ctx.request_repaint_after(std::time::Duration::from_millis(200));
+                            }
+                            let (text, color) = if fresh {
+                                (hint_text.clone(), pal().accent)
+                            } else {
+                                (
+                                    format!("背景模式 {m} · {}", mica_backdrop::mode_name(m)),
+                                    pal().faint,
+                                )
+                            };
+                            ui.label(RichText::new(text).size(10.5).color(color))
+                                .on_hover_text("按 F10 依次切换：1 不透明 / 2 云母 / 3 系统亚克力 / 4 亚克力");
+                        });
+                        ui.add_space(10.0);
+                    }
+                    // 界面缩放：标签 + 百分比（点数字回 100%）
+                    ui.horizontal(|ui| {
+                        ui.add_space(16.0);
+                        ui.label(RichText::new("界面缩放").size(10.5).color(pal().faint));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.add_space(16.0);
+                            let pct = self.scale_edit;
+                            let color = if pct == SCALE_DEFAULT_PCT {
+                                pal().faint
+                            } else {
+                                pal().accent
+                            };
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(format!("{pct}%")).size(10.5).color(color),
+                                    )
+                                    .frame(false),
+                                )
+                                .on_hover_text("点一下回到 100%")
+                                .clicked()
+                            {
+                                self.scale_edit = SCALE_DEFAULT_PCT;
+                                self.apply_scale(ctx);
+                            }
+                        });
+                    });
+                    ui.add_space(2.0);
+                    // 滑块：拖动中只改数字，松手才真正应用（否则界面一边缩放一边追鼠标，抖得没法用）
+                    ui.horizontal(|ui| {
+                        ui.add_space(16.0);
+                        let before = self.scale_edit;
+                        let resp = scale_slider(ui, &mut self.scale_edit, 182.0)
+                            .on_hover_text("界面缩放 80%~160%，松手生效");
+                        if resp.drag_stopped() || (resp.clicked() && self.scale_edit != before) {
+                            self.apply_scale(ctx);
+                        }
+                    });
+                    ui.add_space(12.0);
                     ui.horizontal(|ui| {
                         ui.add_space(16.0);
                         if let Some(m) = theme_switch(ui, theme_mode()) {
@@ -860,46 +1056,8 @@ impl App {
                             self.set_status(format!("主题：{name}"), Tone::Ok);
                         }
                     });
-                    ui.add_space(12.0);
-                    ui.horizontal(|ui| {
-                        ui.add_space(16.0);
-                        ui.label(
-                            RichText::new("单文件 · 无运行库依赖")
-                                .size(10.5)
-                                .color(pal().faint),
-                        );
-                    });
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.add_space(16.0);
-                        ui.label(
-                            RichText::new("Ctrl+1…5 切换模块")
-                                .size(10.5)
-                                .color(pal().faint),
-                        );
-                    });
-                    // 背景材质 / 主题的最近一次切换：5 秒内在这里高亮显示，之后回落成当前档位常驻
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.add_space(16.0);
-                        let m = mica_backdrop::current_mode();
-                        let now = ctx.input(|i| i.time);
-                        let fresh = !hint_text.is_empty() && (now - hint_at) < 5.0;
-                        if fresh {
-                            // 界面是事件驱动重绘的，这里要自己排一次，否则提示会一直停在屏幕上
-                            ctx.request_repaint_after(std::time::Duration::from_millis(200));
-                        }
-                        let (text, color) = if fresh {
-                            (hint_text.clone(), pal().accent)
-                        } else {
-                            (
-                                format!("背景模式 {m} · {}", mica_backdrop::mode_name(m)),
-                                pal().faint,
-                            )
-                        };
-                        ui.label(RichText::new(text).size(10.5).color(color))
-                            .on_hover_text("按 F10 依次切换：1 不透明 / 2 云母 / 3 系统亚克力 / 4 亚克力");
-                    });
+                    ui.add_space(14.0);
+
                 });
             });
 
@@ -1210,7 +1368,7 @@ impl App {
                     "净板厚可直接用作锚泊工况板单元厚度",
                 ] {
                     ui.label(RichText::new(line).size(11.5).color(pal().muted));
-                    ui.add_space(4.0);
+                    ui.add_space(4.0); // (换成下面显式占位)
                 }
             });
 
@@ -1403,7 +1561,7 @@ impl App {
                             .color(pal().muted),
                         );
                         if r.tf <= 0.0 || r.hw <= 0.0 {
-                            ui.add_space(4.0);
+                            ui.allocate_exact_size(vec2(2.0, 4.0), Sense::hover());
                             ui.label(
                                 RichText::new("高度过小，等效翼板厚度非正，请核对规格")
                                     .size(11.5)
@@ -1467,7 +1625,7 @@ impl App {
                         .size(11.5)
                         .color(pal().faint),
                 );
-                ui.add_space(4.0);
+                ui.allocate_exact_size(vec2(2.0, 4.0), Sense::hover());
                 ui.label(
                     RichText::new(format!("t1 / t2 扣除规则：{}", corrosion_rule_short(mode)))
                         .size(11.0)
@@ -1912,30 +2070,11 @@ impl eframe::App for App {
             ctx.set_zoom_factor(zoom_factor());
             install_style(ctx);
             ctx.request_repaint();
-            if let Some(ms) = ctx.input(|i| i.viewport().monitor_size) {
-                // monitor_size 是物理像素，InnerSize 要的是逻辑点（含 zoom）：直接拿物理值去比，
-                // 150%/200% 缩放下会算出一个比屏幕还大的"可用区域"，窗口底边跑到屏幕外。
-                let ppp = ctx.pixels_per_point().max(0.5);
-                let ms_pt = egui::vec2(ms.x / ppp, ms.y / ppp);
-                let avail = egui::vec2(ms_pt.x - 40.0, ms_pt.y - 72.0);
-                let want = egui::vec2(WINDOW_SIZE[0], WINDOW_SIZE[1]);
-                let avail_clamped = egui::vec2(
-                    avail.x.max(MIN_WINDOW_SIZE[0]),
-                    avail.y.max(MIN_WINDOW_SIZE[1]),
-                );
-                if want.x > avail_clamped.x || want.y > avail_clamped.y {
-                    let fit = egui::vec2(
-                        want.x.min(avail_clamped.x),
-                        want.y.min(avail_clamped.y),
-                    );
-                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(fit));
-                    diag(&format!(
-                        "window: 显示器 {ms:?}（ppp={ppp:.2} → {ms_pt:?} 逻辑），可用 {avail:?}，窗口设为 {fit:?}（按显示器收窄）"
-                    ));
-                }
-            }
+            fit_window_to_monitor(ctx, false);
         }
         let mut jump: Option<usize> = None;
+        // 界面缩放的快捷键：Ctrl+加号放大 / Ctrl+减号缩小 / Ctrl+0 回到 100%
+        let mut scale_step: Option<i32> = None;
         ctx.input_mut(|i| {
             if i.consume_key(egui::Modifiers::CTRL, egui::Key::Num1) {
                 jump = Some(0);
@@ -1958,7 +2097,34 @@ impl eframe::App for App {
             if i.consume_key(egui::Modifiers::CTRL, egui::Key::D) {
                 self.lines.pending_copy = true;
             }
+            if i.consume_key(egui::Modifiers::CTRL, egui::Key::Plus)
+                || i.consume_key(
+                    egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
+                    egui::Key::Plus,
+                )
+            {
+                scale_step = Some(1);
+            }
+            if i.consume_key(egui::Modifiers::CTRL, egui::Key::Minus) {
+                scale_step = Some(-1);
+            }
+            if i.consume_key(egui::Modifiers::CTRL, egui::Key::Num0) {
+                scale_step = Some(0);
+            }
         });
+        if let Some(step) = scale_step {
+            let next = match step {
+                0 => SCALE_DEFAULT_PCT,
+                1 => (self.scale_edit + SCALE_STEP_PCT).min(SCALE_MAX_PCT),
+                _ => self.scale_edit
+                    .saturating_sub(SCALE_STEP_PCT)
+                    .max(SCALE_MIN_PCT),
+            };
+            if next != self.scale_edit || step == 0 {
+                self.scale_edit = next;
+                self.apply_scale(ctx);
+            }
+        }
         if let Some(p) = jump {
             if p != self.page {
                 self.page = p;
@@ -1992,15 +2158,28 @@ impl eframe::App for App {
                     st.visuals.widgets.hovered.bg_fill = pal().scroll_handle_hover;
                     st.visuals.widgets.active.bg_fill = pal().scroll_handle_hover;
 
-                    egui::ScrollArea::vertical()
+                    // 内容区够宽时和原来一样只用纵向滚动；窄到两列卡片会互相压上去的时候
+                    // （窗口拖得比最小尺寸还窄、或界面放大后屏幕装不下）才切成双向滚动并保住最小宽度
+                    let narrow = ui.available_width() - 14.0 < PAGE_MIN_WIDTH;
+                    let mut scroll = if narrow {
+                        egui::ScrollArea::both()
+                    } else {
+                        egui::ScrollArea::vertical()
+                    };
+                    scroll
                         .id_salt("page_scroll")
                         .auto_shrink([false, false])
-                        .show(ui, |ui| match page {
-                            0 => self.page_lines(ui, ctx),
-                            1 => self.page_bulb(ui),
-                            2 => self.page_plate(ui),
-                            3 => self.page_force(ui),
-                            _ => self.page_bolts(ui),
+                        .show(ui, |ui| {
+                            if narrow {
+                                ui.set_min_width(PAGE_MIN_WIDTH);
+                            }
+                            match page {
+                                0 => self.page_lines(ui, ctx),
+                                1 => self.page_bulb(ui),
+                                2 => self.page_plate(ui),
+                                3 => self.page_force(ui),
+                                _ => self.page_bolts(ui),
+                            }
                         });
                 });
             });
@@ -2074,9 +2253,9 @@ fn pick_system_font() -> Option<(String, Vec<u8>, u32)> {
     None
 }
 
-/// 整体缩放系数：默认 1.15，可由 SHIPFEA_ZOOM 覆盖
+/// 整体缩放系数：基底 1.15 × 用户缩放百分比，可由 SHIPFEA_ZOOM 覆盖
 fn zoom_factor() -> f32 {
-    let mut zoom = ZOOM_DEFAULT;
+    let mut zoom = ZOOM_DEFAULT * (ui_scale_pct() as f32 / 100.0);
     if let Some(z) = std::env::var_os("SHIPFEA_ZOOM") {
         if let Ok(z) = z.to_string_lossy().trim().parse::<f32>() {
             if (0.5..=3.0).contains(&z) {
@@ -2085,6 +2264,33 @@ fn zoom_factor() -> f32 {
         }
     }
     zoom
+}
+
+/// 按显示器可用区域给窗口定尺寸。
+/// monitor_size 是物理像素，InnerSize 要的是逻辑点（含 zoom）：直接拿物理值去比，
+/// 150%/200% 缩放下会算出一个比屏幕还大的"可用区域"，窗口底边跑到屏幕外。
+/// 最小尺寸同时按可用区域收一下，否则界面放大后（逻辑点意义上的屏幕变小）最小尺寸会把窗口顶出屏幕。
+fn fit_window_to_monitor(ctx: &egui::Context, force: bool) {
+    let Some(ms) = ctx.input(|i| i.viewport().monitor_size) else {
+        return;
+    };
+    let ppp = ctx.pixels_per_point().max(0.5);
+    let ms_pt = vec2(ms.x / ppp, ms.y / ppp);
+    let avail = vec2(ms_pt.x - 40.0, ms_pt.y - 72.0);
+    let min_now = vec2(
+        MIN_WINDOW_SIZE[0].min(avail.x).max(320.0),
+        MIN_WINDOW_SIZE[1].min(avail.y).max(240.0),
+    );
+    ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(min_now));
+    let want = vec2(WINDOW_SIZE[0], WINDOW_SIZE[1]);
+    let avail_clamped = vec2(avail.x.max(min_now.x), avail.y.max(min_now.y));
+    if force || want.x > avail_clamped.x || want.y > avail_clamped.y {
+        let fit = vec2(want.x.min(avail_clamped.x), want.y.min(avail_clamped.y));
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(fit));
+        diag(&format!(
+            "window: 显示器 {ms:?}（ppp={ppp:.2} → {ms_pt:?} 逻辑），可用 {avail:?}，窗口设为 {fit:?}，最小 {min_now:?}"
+        ));
+    }
 }
 
 fn install_fonts(ctx: &egui::Context) {
@@ -2291,16 +2497,26 @@ fn card_header(
     hint: Option<&str>,
     right: Option<egui::WidgetText>,
 ) -> Response {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 10.0;
+    let title_label = |ui: &mut egui::Ui| {
         ui.label(RichText::new(title).size(14.5).color(pal().text));
         if let Some(hint) = hint {
-            ui.label(RichText::new(hint).size(12.0).color(pal().muted));
+            // 窄窗口（或界面放大）时说明会被截断，而不是压到右端那一段上
+            ui.add(
+                egui::Label::new(RichText::new(hint).size(12.0).color(pal().muted))
+                    .truncate(),
+            );
         }
+    };
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
         if let Some(right) = right {
+            // 右端项先贴右侧排好，剩下的宽度才给标题和说明：顺序反了文字会叠在一起
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(right);
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| title_label(ui));
             });
+        } else {
+            title_label(ui);
         }
     })
     .response
@@ -2341,6 +2557,87 @@ fn tab_button(ui: &mut egui::Ui, text: &str, selected: bool) -> Response {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     response
+}
+
+/// 界面缩放滑块：外观照豆包输入法那一根——粗一点的圆头轨道 + 已选段填主题蓝
+/// + 一排刻度点 + 白色圆手柄（带浅影）+ 两端 A 小 A 大。
+/// 拖动时按 10% 吸附，数值实时跟着变；是否应用由调用方在松手（drag_stopped）时决定。
+fn scale_slider(ui: &mut egui::Ui, pct: &mut u32, width: f32) -> Response {
+    // 高度比"轨道 + 两端 A"实际用到的 48 多留 12：bottom_up 布局里分配的空隙会被 item_spacing 吃掉，
+    // 这部分空白留在滑块矩形内部，保证 A 不会贴到下面的主题开关
+    let h = 42.0;
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, h), Sense::click_and_drag());
+    let track_y = rect.top() + 13.0;
+    let knob_r = 10.5;
+    let track_h = 9.0;
+    let usable = (width - knob_r * 2.0).max(1.0);
+    let span = (SCALE_MAX_PCT - SCALE_MIN_PCT) as f32;
+    let t = ((*pct).clamp(SCALE_MIN_PCT, SCALE_MAX_PCT) as f32 - SCALE_MIN_PCT as f32) / span;
+    let kx = rect.left() + knob_r + t * usable;
+
+    let p = ui.painter();
+    // 轨道：细线一根，两端各嵌一个端点圆（豆包那根就是圆点包在轨道里）
+    let track_h = 6.0;
+    let track = Rect::from_min_max(
+        pos2(rect.left() + knob_r - 3.5, track_y - track_h / 2.0),
+        pos2(rect.right() - knob_r + 3.5, track_y + track_h / 2.0),
+    );
+    p.rect_filled(track, Rounding::same(track_h / 2.0), pal().slider_track);
+    // 中间等距的 4 个刻度点
+    for i in 1..5 {
+        let x = rect.left() + knob_r + (i as f32 / 5.0) * usable;
+        p.circle_filled(pos2(x, track_y), 1.2, pal().slider_tick);
+    }
+    // 已选段：左端点圆到手柄，填主题蓝
+    let filled = Rect::from_min_max(track.min, pos2(kx, track.max.y));
+    if filled.width() > 1.0 {
+        p.rect_filled(filled, Rounding::same(track_h / 2.0), pal().accent);
+    }
+    // 两端的端点圆：左端被蓝色段包住（用深一点的蓝），右端是灰点
+    p.circle_filled(pos2(track.min.x + 3.0, track_y), 3.6, pal().accent_dark);
+    p.circle_filled(pos2(track.max.x - 3.0, track_y), 3.6, pal().slider_tick);
+    // 手柄：一层浅影 + 白底描边的圆，压在填充与底色交界处
+    p.circle_filled(
+        pos2(kx, track_y + 2.0),
+        knob_r + 0.5,
+        Color32::from_black_alpha(20),
+    );
+    p.circle(
+        pos2(kx, track_y),
+        knob_r,
+        pal().slider_knob,
+        Stroke::new(1.0_f32, pal().slider_knob_stroke),
+    );
+    // 两端：A 小 / A 大，与轨道左右端点对齐
+    p.text(
+        pos2(rect.left() + 1.0, track_y + 16.0),
+        Align2::LEFT_CENTER,
+        "A",
+        FontId::new(11.5, FontFamily::Proportional),
+        pal().muted,
+    );
+    p.text(
+        pos2(rect.right() - 1.0, track_y + 16.0),
+        Align2::RIGHT_CENTER,
+        "A",
+        FontId::new(13.5, FontFamily::Proportional),
+        pal().muted,
+    );
+
+    if resp.dragged() || resp.clicked() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let rel = ((pos.x - rect.left() - knob_r) / usable).clamp(0.0, 1.0);
+            let raw = SCALE_MIN_PCT as f32 + rel * span;
+            let step = SCALE_STEP_PCT as f32;
+            let snapped = (((raw / step).round() * step) as u32)
+                .clamp(SCALE_MIN_PCT, SCALE_MAX_PCT);
+            if snapped != *pct {
+                *pct = snapped;
+            }
+        }
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
 }
 
 /// 主题三段切换：浅色 / 深色 / 跟随系统，返回被点中的模式
@@ -2464,7 +2761,7 @@ fn secondary_button(ui: &mut egui::Ui, text: &str) -> Response {
 fn labeled_field(ui: &mut egui::Ui, label: &str, value: &mut String) {
     ui.vertical(|ui| {
         ui.label(RichText::new(label).size(12.0).color(pal().muted));
-        ui.add_space(4.0);
+        ui.allocate_exact_size(vec2(2.0, 4.0), Sense::hover());
         let id = ui.make_persistent_id(("field", label));
         let focused = ui.memory(|m| m.has_focus(id));
         let stroke = if focused {
