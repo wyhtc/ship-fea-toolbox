@@ -1,16 +1,16 @@
-# 船舶有限元工具箱 v1.0.43
+# 船舶有限元工具箱 v1.0.50
 
 把日常做锚系泊 / 舵系 / 基座结构校核时零散用到的几个小工具合并成了一个 Windows 程序，Rust + egui 原生实现，单文件、不联网、不写注册表。
 
 ## 下载
 
-预编译 Windows 单文件：[Releases](https://github.com/wyhtc/ship-fea-toolbox/releases) → `ship-fea-toolbox-v1.0.43-windows-x64.exe`（文件名带版本号，便于区分在用版本）。
+预编译 Windows 单文件：[Releases](https://github.com/wyhtc/ship-fea-toolbox/releases) → `ship-fea-toolbox-v1.0.50-windows-x64.exe`（文件名带版本号，便于区分在用版本）。
 
 支持 Windows 7 SP1 / 8.1 / 10 / 11（x64）。Win7 兼容构建用 rustc 1.77.2 + 静态 CRT，导入表只依赖 Win7 自带 DLL，细节见 [docs/WIN7.md](docs/WIN7.md)。
 
 窗口置顶：页头右上角的「置顶」按钮或 `Ctrl+T`，开了会一直显示在其他窗口之上，状态会记住（`top=1` 写进 ini）。
 
-界面支持浅色 / 深色 / 跟随系统三档主题（v1.0.11 起，侧栏左下角切换、点过会记住，详见 [docs/THEME.md](docs/THEME.md)）；在 Windows 11 上会启用云母（Mica）半透明背景，Win7 / 10 自动退回不透明样式，详见 [docs/MICA.md](docs/MICA.md)；字体与字号说明见 [docs/FONT.md](docs/FONT.md)。
+界面支持浅色 / 深色 / 跟随系统三档主题（v1.0.11 起，侧栏左下角切换、点过会记住，详见 [docs/THEME.md](docs/THEME.md)）；「跟随系统」靠定时读系统设置实现，改系统深浅色约 1 秒内跟上，不用重启；在 Windows 11 上会启用云母（Mica）半透明背景，Win7 / 10 自动退回不透明样式，详见 [docs/MICA.md](docs/MICA.md)；字体与字号说明见 [docs/FONT.md](docs/FONT.md)。
 
 
 ## 包含的五个模块
@@ -82,6 +82,8 @@ H  = hw + tf
 - Ctrl+1…5 切模块；坐标页 Ctrl+Enter 转换、Ctrl+D 复制结果
 - 坐标页的原始文本、结果文本都是固定高度区域，内容多了在框内滚动，按钮与结果区不会被顶走
 - 所有计算本地完成，输入即算（分力 / 板厚 / 球扁钢），坐标页点「开始转换」或 Ctrl+Enter
+- **右键菜单**：输入框与文本区用系统原生菜单（剪切 / 复制 / 粘贴 / 全选 / 清空），外观与资源管理器一致；结果数值块可复制「数值 + 单位」，换算公式行可复制整行，只读结果区为「复制全部」
+- 主题切「跟随系统」时实时生效：改 Windows 深浅色约 1 秒内跟着变，不必重启；系统「个性化 → 颜色」里的强调色开关来回拨也不会把输入框文字配色带乱
 - 图标全部为程序内矢量自绘，不依赖外部素材；按钮为固定尺寸自绘控件，不受系统字体度量影响
 
 ## 字体
@@ -101,7 +103,7 @@ H  = hw + tf
 ## 文件
 
 ```
-船舶有限元工具箱_v1.0.43.exe   直接双击运行，无需安装、无运行库依赖
+船舶有限元工具箱_v1.0.50.exe   直接双击运行，无需安装、无运行库依赖
 src/main.rs                   界面与绘制
 src/logic.rs                  五个模块的纯计算逻辑 + 单元测试
 assets/                       字体子集、应用图标

@@ -157,19 +157,31 @@ fn resolve_dark(ctx: &egui::Context) -> bool {
     match theme_mode() {
         ThemeMode::Light => false,
         ThemeMode::Dark => true,
-        ThemeMode::System => matches!(ctx.system_theme(), Some(egui::Theme::Dark)),
+        // 跟随系统：优先直接读系统设置（winit 的 ThemeChanged 在有些窗口上不派发，
+        // 只靠 ctx.system_theme() 会变成"要重启软件才变色"）
+        ThemeMode::System => mica_backdrop::system_dark()
+            .or_else(|| ctx.system_theme().map(|t| t == egui::Theme::Dark))
+            .unwrap_or(false),
     }
+}
+
+/// 把 egui 的 theme 钉到我们算好的深浅上（不用 FollowSystem，避免它自己换 style）
+fn apply_theme_pref(ctx: &egui::Context, d: bool) {
+    let want = if d {
+        egui::ThemePreference::Dark
+    } else {
+        egui::ThemePreference::Light
+    };
+    ctx.set_theme(want);
 }
 
 /// 切换模式：同步 egui 的 theme preference，并让云母切浅/深
 fn apply_theme_mode(ctx: &egui::Context, mode: ThemeMode) {
     set_theme_mode(mode);
-    ctx.set_theme(match mode {
-        ThemeMode::Light => egui::ThemePreference::Light,
-        ThemeMode::Dark => egui::ThemePreference::Dark,
-        ThemeMode::System => egui::ThemePreference::System,
-    });
     let d = resolve_dark(ctx);
+    // 不用 ThemePreference::System：egui 自己跟随系统时会在系统事件里切 theme、
+    // 换成另一套 style，界面配色就乱了（要手动切一次深浅才恢复）。跟随系统由我们读注册表来做。
+    apply_theme_pref(ctx, d);
     DARK_UI.store(d, Ordering::Relaxed);
     mica_backdrop::set_dark(d);
     install_style(ctx);
@@ -365,12 +377,71 @@ fn pal() -> &'static Palette {
     if dark() { &DARK_PAL } else { &LIGHT_PAL }
 }
 
+/// 按调色板生成一套 style。palette 与深浅都从参数来，不读全局，
+/// 这样浅/深两套可以一次都装好。
+fn make_style(base: &egui::Style, p: &Palette, d: bool) -> egui::Style {
+    let mut style = base.clone();
+    let mut v = if d {
+        egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
+    };
+    let card = if mica() {
+        translucent(p.card, if d { 206 } else { 178 })
+    } else {
+        p.card
+    };
+    let bg = if mica() {
+        translucent(p.bg, if d { 112 } else { 40 })
+    } else {
+        p.bg
+    };
+    let field = if mica() {
+        translucent(p.field_bg, if d { 222 } else { 196 })
+    } else {
+        p.field_bg
+    };
+    v.panel_fill = bg;
+    // 弹窗（右键菜单、tooltip）也吃这个底色：Mica 下别设全透明，否则菜单白字直接浮在材质上
+    v.window_fill = card;
+    v.window_stroke = Stroke::new(1.0_f32, p.border);
+    v.menu_rounding = Rounding::same(8.0);
+    v.extreme_bg_color = field;
+    v.override_text_color = Some(p.text);
+    // 选中背景要和白底拉开差距：半透明色叠在浅灰底色上几乎看不出，直接用不透明的浅蓝/深蓝
+    v.selection.bg_fill = if d {
+        Color32::from_rgb(0x2C, 0x48, 0x78)
+    } else {
+        Color32::from_rgb(0xBF, 0xD3, 0xFF)
+    };
+    v.selection.stroke = Stroke::new(1.0_f32, p.accent);
+    v.widgets.noninteractive.bg_fill = card;
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, p.border);
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, p.text);
+    v.widgets.inactive.bg_fill = field;
+    v.widgets.inactive.weak_bg_fill = card;
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, p.field_border);
+    v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, p.text);
+    v.widgets.hovered.bg_fill = p.accent_light;
+    v.widgets.hovered.weak_bg_fill = p.accent_light;
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, p.field_border_hover);
+    v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, p.text);
+    v.widgets.active.bg_fill = p.accent_light;
+    v.widgets.active.weak_bg_fill = p.accent_light;
+    v.widgets.active.bg_stroke = Stroke::new(1.5_f32, p.accent);
+    v.widgets.active.fg_stroke = Stroke::new(1.0_f32, p.text);
+    v.widgets.open.bg_stroke = Stroke::new(1.0_f32, p.accent);
+    v.window_rounding = Rounding::same(12.0);
+    style.visuals = v;
+    style
+}
+
 fn install_style(ctx: &egui::Context) {
-    let mut style = (*ctx.style()).clone();
-    style.spacing.scroll.floating = false;
-    style.spacing.item_spacing = Vec2::new(10.0, 8.0);
-    style.spacing.button_padding = Vec2::new(14.0, 6.0);
-    style.text_styles = [
+    let mut base = (*ctx.style_of(egui::Theme::Light)).clone();
+    base.spacing.scroll.floating = false;
+    base.spacing.item_spacing = Vec2::new(10.0, 8.0);
+    base.spacing.button_padding = Vec2::new(14.0, 6.0);
+    base.text_styles = [
         (TextStyle::Heading, FontId::new(19.0, FontFamily::Proportional)),
         (TextStyle::Body, FontId::new(14.0, FontFamily::Proportional)),
         (TextStyle::Button, FontId::new(14.0, FontFamily::Proportional)),
@@ -378,47 +449,10 @@ fn install_style(ctx: &egui::Context) {
         (TextStyle::Monospace, FontId::new(13.5, FontFamily::Monospace)),
     ]
     .into();
-
-    let mut v = if dark() {
-        egui::Visuals::dark()
-    } else {
-        egui::Visuals::light()
-    };
-    v.panel_fill = bg_fill();
-    v.window_fill = if mica() {
-        Color32::TRANSPARENT
-    } else {
-        pal().card
-    };
-    v.extreme_bg_color = field_fill();
-    v.override_text_color = Some(pal().text);
-    // 选中背景要和白底拉开差距：半透明色叠在浅灰底色上几乎看不出，直接用不透明的浅蓝/深蓝
-    v.selection.bg_fill = if dark() {
-        Color32::from_rgb(0x2C, 0x48, 0x78)
-    } else {
-        Color32::from_rgb(0xBF, 0xD3, 0xFF)
-    };
-    v.selection.stroke = Stroke::new(1.0_f32, pal().accent);
-    v.widgets.noninteractive.bg_fill = card_fill();
-    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, pal().border);
-    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, pal().text);
-    v.widgets.inactive.bg_fill = field_fill();
-    v.widgets.inactive.weak_bg_fill = card_fill();
-    v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, pal().field_border);
-    v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, pal().text);
-    v.widgets.hovered.bg_fill = pal().accent_light;
-    v.widgets.hovered.weak_bg_fill = pal().accent_light;
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, pal().field_border_hover);
-    v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, pal().text);
-    v.widgets.active.bg_fill = pal().accent_light;
-    v.widgets.active.weak_bg_fill = pal().accent_light;
-    v.widgets.active.bg_stroke = Stroke::new(1.5_f32, pal().accent);
-    v.widgets.active.fg_stroke = Stroke::new(1.0_f32, pal().text);
-    v.widgets.open.bg_stroke = Stroke::new(1.0_f32, pal().accent);
-    v.window_rounding = Rounding::same(12.0);
-    style.visuals = v;
-
-    ctx.set_style(style);
+    // 浅/深两套 style 都装上：egui 因系统主题事件自己切 theme 时用的就是这两套，
+    // 只装当前那套的话，另一套还是 egui 默认色（输入框文字、底色就全跑偏了）。
+    ctx.set_style_of(egui::Theme::Light, make_style(&base, &LIGHT_PAL, false));
+    ctx.set_style_of(egui::Theme::Dark, make_style(&base, &DARK_PAL, true));
 }
 
 // ==================== 通用控件 ====================
@@ -790,12 +824,8 @@ impl App {
         install_fonts(&cc.egui_ctx);
         let mode = theme_from_env().or(saved_theme).unwrap_or(ThemeMode::System);
         set_theme_mode(mode);
-        cc.egui_ctx.set_theme(match mode {
-            ThemeMode::Light => egui::ThemePreference::Light,
-            ThemeMode::Dark => egui::ThemePreference::Dark,
-            ThemeMode::System => egui::ThemePreference::System,
-        });
         let d = resolve_dark(&cc.egui_ctx);
+        apply_theme_pref(&cc.egui_ctx, d);
         DARK_UI.store(d, Ordering::Relaxed);
         mica_backdrop::set_dark(d);
         install_style(&cc.egui_ctx);
@@ -1065,6 +1095,7 @@ impl App {
 
         if let Some(i) = switch_to {
             self.page = i;
+            sel_keep_clear();
             self.set_status("就绪", Tone::Ok);
         }
     }
@@ -1982,6 +2013,9 @@ impl eframe::App for App {
             diag("topmost: 恢复置顶");
         }
 
+        // 右键菜单刚关掉的头几帧：把被失焦清掉的焦点/选区补回来
+        sel_keep_tick(ctx);
+
         // Ctrl+T：开关窗口置顶
         if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::T)) {
             let on = !topmost();
@@ -2053,11 +2087,34 @@ impl eframe::App for App {
             }
         }
 
+        // 跟随系统时每 0.8 秒自唤醒一次：窗口空闲不会重绘，没有帧就读不到系统改色
+        if theme_mode() == ThemeMode::System {
+            ctx.request_repaint_after(std::time::Duration::from_millis(800));
+        }
+
         // 系统主题可能随时变（跟随系统模式），变了就重排配色
         let want_dark = resolve_dark(ctx);
         if want_dark != dark() {
             DARK_UI.store(want_dark, Ordering::Relaxed);
             mica_backdrop::set_dark(want_dark);
+            apply_theme_pref(ctx, want_dark);
+            install_style(ctx);
+            ctx.request_repaint();
+        }
+        // egui 的当前 theme 必须和我们排的深浅一致：系统那堆颜色开关一动，
+        // winit 可能报 ThemeChanged，egui 就会自己换 theme；不一致时马上掰回来。
+        let want_theme = if dark() {
+            egui::Theme::Dark
+        } else {
+            egui::Theme::Light
+        };
+        if ctx.theme() != want_theme {
+            apply_theme_pref(ctx, dark());
+            install_style(ctx);
+            ctx.request_repaint();
+        } else if ctx.style().visuals.override_text_color != Some(pal().text) {
+            // style 被谁重置过（egui 换 theme、系统主题事件）就补齐，
+            // 不然输入框里的字会跟底色一个色，必须手动切一次深浅才回来
             install_style(ctx);
             ctx.request_repaint();
         }
@@ -2128,6 +2185,7 @@ impl eframe::App for App {
         if let Some(p) = jump {
             if p != self.page {
                 self.page = p;
+                sel_keep_clear();
                 self.set_status("就绪", Tone::Ok);
             }
         }
@@ -2569,7 +2627,6 @@ fn scale_slider(ui: &mut egui::Ui, pct: &mut u32, width: f32) -> Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(width, h), Sense::click_and_drag());
     let track_y = rect.top() + 13.0;
     let knob_r = 10.5;
-    let track_h = 9.0;
     let usable = (width - knob_r * 2.0).max(1.0);
     let span = (SCALE_MAX_PCT - SCALE_MIN_PCT) as f32;
     let t = ((*pct).clamp(SCALE_MIN_PCT, SCALE_MAX_PCT) as f32 - SCALE_MIN_PCT as f32) / span;
@@ -2764,17 +2821,21 @@ fn labeled_field(ui: &mut egui::Ui, label: &str, value: &mut String) {
         ui.allocate_exact_size(vec2(2.0, 4.0), Sense::hover());
         let id = ui.make_persistent_id(("field", label));
         let focused = ui.memory(|m| m.has_focus(id));
+        let prev_sel =
+            egui::text_edit::TextEditState::load(ui.ctx(), id).and_then(|s| s.cursor.char_range());
         let stroke = if focused {
             Stroke::new(1.5_f32, pal().accent)
         } else {
             Stroke::new(1.0_f32, pal().field_border)
         };
-        egui::Frame::none()
+        let resp = egui::Frame::none()
             .fill(field_fill())
             .stroke(stroke)
             .rounding(Rounding::same(7.0))
             .inner_margin(Margin::same(1.0))
             .show(ui, |ui| {
+                // 失焦但还在保选区时，先把高亮垫在文字下面
+                paint_keep_selection(ui, id, value);
                 ui.add(
                     egui::TextEdit::singleline(value)
                         .id(id)
@@ -2783,14 +2844,52 @@ fn labeled_field(ui: &mut egui::Ui, label: &str, value: &mut String) {
                         .desired_width(f32::INFINITY)
                         .margin(Margin::symmetric(9.0, 8.0))
                         .vertical_align(Align::Center),
-                );
-            });
+                )
+            })
+            .inner;
+        text_ctx_menu(&resp, value, true, prev_sel);
     });
+}
+
+/// 只读文本块（结果数字、公式行）的右键菜单：只给「复制」，复制这一块的内容。
+fn copy_ctx_menu(ui: &mut egui::Ui, rect: Rect, salt: &str, text: String) {
+    let id = ui.auto_id_with(("copy_ctx", salt));
+    let resp = ui.interact(rect, id, Sense::click());
+    #[cfg(windows)]
+    {
+        if resp.secondary_clicked() && !text.is_empty() {
+            if sys_menu::popup(&[("复制", CTX_COPY, true)]).is_some() {
+                resp.ctx.copy_text(text);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let payload = text.clone();
+        resp.context_menu(|ui| {
+            ui.set_min_width(86.0);
+            if ui
+                .add_enabled(
+                    !payload.is_empty(),
+                    egui::Button::new(RichText::new("复制").size(12.5)),
+                )
+                .clicked()
+            {
+                ui.ctx().copy_text(payload.clone());
+                ui.close_menu();
+            }
+        });
+    }
 }
 
 /// 结果数值块：小标签 + 大号等宽数字 + 单位
 fn metric_box(ui: &mut egui::Ui, label: &str, value: String, unit: &str, color: Color32) {
-    egui::Frame::none()
+    let copied = if unit.trim().is_empty() {
+        value.clone()
+    } else {
+        format!("{value} {unit}")
+    };
+    let block = egui::Frame::none()
         .fill(field_fill())
         .stroke(Stroke::new(1.0_f32, pal().border))
         .rounding(Rounding::same(9.0))
@@ -2809,10 +2908,11 @@ fn metric_box(ui: &mut egui::Ui, label: &str, value: String, unit: &str, color: 
                 ui.label(RichText::new(unit).size(11.5).color(pal().faint));
             });
         });
+    copy_ctx_menu(ui, block.response.rect, label, copied);
 }
 
 fn formula_line(ui: &mut egui::Ui, sym: &str, expr: &str) {
-    ui.horizontal(|ui| {
+    let line = ui.horizontal(|ui| {
         ui.allocate_ui_with_layout(
             vec2(30.0, 18.0),
             Layout::left_to_right(Align::Center),
@@ -2833,10 +2933,513 @@ fn formula_line(ui: &mut egui::Ui, sym: &str, expr: &str) {
                 .color(pal().text),
         );
     });
+    copy_ctx_menu(ui, line.response.rect, sym, format!("{sym} = {expr}"));
 }
 
 fn copy_text(ui: &egui::Ui, text: String) {
     ui.ctx().output_mut(|o| o.copied_text = text);
+}
+
+// ==================== 右键菜单 ====================
+// egui 0.29 的 TextEdit 不带内建右键菜单。Windows 上直接弹系统原生菜单（Win32 TrackPopupMenu），
+// 字体、圆角、跟随系统语言都是系统的；其它平台退回 egui 自绘菜单，逻辑一致。
+const CTX_CUT: u32 = 1;
+const CTX_COPY: u32 = 2;
+const CTX_PASTE: u32 = 3;
+const CTX_SELECT_ALL: u32 = 4;
+const CTX_CLEAR: u32 = 5;
+
+#[cfg(windows)]
+mod sys_menu {
+    //! 只包一层 Win32：弹系统右键菜单 + 读系统剪贴板文本。
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn CreatePopupMenu() -> isize;
+        fn DestroyMenu(menu: isize) -> i32;
+        fn AppendMenuW(menu: isize, flags: u32, id: usize, text: *const u16) -> i32;
+        fn TrackPopupMenu(
+            menu: isize,
+            flags: u32,
+            x: i32,
+            y: i32,
+            reserved: i32,
+            hwnd: isize,
+            rect: *const c_void,
+        ) -> i32;
+        fn GetActiveWindow() -> isize;
+        fn GetForegroundWindow() -> isize;
+        fn SetForegroundWindow(hwnd: isize) -> i32;
+        fn GetCursorPos(p: *mut Point) -> i32;
+        fn PostMessageW(hwnd: isize, msg: u32, w: usize, l: isize) -> i32;
+        fn OpenClipboard(hwnd: isize) -> i32;
+        fn CloseClipboard() -> i32;
+        fn GetClipboardData(fmt: u32) -> isize;
+        fn IsClipboardFormatAvailable(fmt: u32) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalLock(h: isize) -> *mut c_void;
+        fn GlobalUnlock(h: isize) -> i32;
+    }
+
+    const MF_STRING: u32 = 0x0000;
+    const MF_GRAYED: u32 = 0x0001;
+    const MF_SEPARATOR: u32 = 0x0800;
+    const TPM_RETURNCMD: u32 = 0x0100;
+    const TPM_RIGHTBUTTON: u32 = 0x0002;
+    const CF_UNICODETEXT: u32 = 13;
+    const WM_NULL: u32 = 0;
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// items：(菜单文字, 命令号, 是否可点)，文字为 "-" 表示分隔线。
+    /// 返回选中的命令号；点空白处取消时为 None。TrackPopupMenu 自带消息循环，会阻塞到用户选完。
+    pub fn popup(items: &[(&str, u32, bool)]) -> Option<u32> {
+        let hwnd = unsafe {
+            let active = GetActiveWindow();
+            if active != 0 {
+                active
+            } else {
+                GetForegroundWindow()
+            }
+        };
+        if hwnd == 0 {
+            return None;
+        }
+        unsafe {
+            let mut pt = Point { x: 0, y: 0 };
+            GetCursorPos(&mut pt);
+            let menu = CreatePopupMenu();
+            if menu == 0 {
+                return None;
+            }
+            for (label, id, enabled) in items {
+                if *label == "-" {
+                    AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+                    continue;
+                }
+                let mut flags = MF_STRING;
+                if !*enabled {
+                    flags |= MF_GRAYED;
+                }
+                let w = wide(label);
+                AppendMenuW(menu, flags, *id as usize, w.as_ptr());
+            }
+            // MSDN：弹出前先把菜单挂到前台窗口，否则点窗口外面菜单不消失
+            SetForegroundWindow(hwnd);
+            let cmd = TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                pt.x,
+                pt.y,
+                0,
+                hwnd,
+                std::ptr::null(),
+            );
+            DestroyMenu(menu);
+            PostMessageW(hwnd, WM_NULL, 0, 0);
+            // 菜单关掉后把前台还给我们的窗口，winit 才会收到“重新聚焦”，
+            // 否则控件焦点一直补不回来，选区就没有高亮
+            SetForegroundWindow(hwnd);
+            if cmd > 0 {
+                Some(cmd as u32)
+            } else {
+                None
+            }
+        }
+    }
+
+    pub fn clipboard_text() -> Option<String> {
+        unsafe {
+            if IsClipboardFormatAvailable(CF_UNICODETEXT) == 0 || OpenClipboard(0) == 0 {
+                return None;
+            }
+            let handle = GetClipboardData(CF_UNICODETEXT);
+            if handle == 0 {
+                CloseClipboard();
+                return None;
+            }
+            let p = GlobalLock(handle) as *const u16;
+            if p.is_null() {
+                CloseClipboard();
+                return None;
+            }
+            let mut n = 0usize;
+            while *p.add(n) != 0 {
+                n += 1;
+            }
+            let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, n));
+            GlobalUnlock(handle);
+            CloseClipboard();
+            if s.trim().is_empty() {
+                None
+            } else {
+                Some(s)
+            }
+        }
+    }
+
+    pub fn has_clipboard_text() -> bool {
+        unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) != 0 }
+    }
+}
+
+fn clipboard_text() -> Option<String> {
+    #[cfg(windows)]
+    {
+        sys_menu::clipboard_text()
+    }
+    #[cfg(not(windows))]
+    {
+        arboard::Clipboard::new()
+            .ok()
+            .and_then(|mut c| c.get_text().ok())
+            .filter(|s| !s.trim().is_empty())
+    }
+}
+
+fn clipboard_has_text() -> bool {
+    #[cfg(windows)]
+    {
+        sys_menu::has_clipboard_text()
+    }
+    #[cfg(not(windows))]
+    {
+        clipboard_text().is_some()
+    }
+}
+
+fn ctx_copy(ctx: &egui::Context, text: String) {
+    ctx.copy_text(text);
+}
+
+/// 执行菜单命令：改文本，再把光标/选区写回去（不写会停在旧位置）。
+fn ctx_apply(
+    ctx: &egui::Context,
+    resp_id: egui::Id,
+    text: &mut String,
+    editable: bool,
+    chars: &[char],
+    a: usize,
+    b: usize,
+    cmd: u32,
+) {
+    let n = chars.len();
+    let selected: String = chars[a..b].iter().collect();
+    let mut caret = a;
+    let mut range: Option<(usize, usize)> = None;
+    let mut touched = false;
+    match cmd {
+        CTX_CUT if editable && b > a => {
+            ctx_copy(ctx, selected);
+            *text = chars[..a].iter().chain(chars[b..].iter()).collect();
+            touched = true;
+        }
+        CTX_COPY if b > a => ctx_copy(ctx, selected),
+        // 没选中时复制全部，和系统输入框一致
+        CTX_COPY => ctx_copy(ctx, text.clone()),
+        CTX_PASTE if editable => {
+            if let Some(clip) = clipboard_text() {
+                let before: String = chars[..a].iter().collect();
+                let after: String = chars[b..].iter().collect();
+                *text = format!("{before}{clip}{after}");
+                caret = a + clip.chars().count();
+                touched = true;
+            }
+        }
+        CTX_SELECT_ALL => {
+            range = Some((0, n));
+            touched = true;
+        }
+        CTX_CLEAR if editable => {
+            text.clear();
+            caret = 0;
+            touched = true;
+        }
+        _ => {}
+    }
+    if !touched {
+        // 只复制不改文本：不写光标，但焦点要还回去，不然菜单关掉后选区没高亮、光标也不闪
+        if editable {
+            ctx.memory_mut(|m| m.request_focus(resp_id));
+        }
+        return;
+    }
+    let mut st = egui::text_edit::TextEditState::load(ctx, resp_id).unwrap_or_default();
+    let r = match range {
+        Some((x, y)) => egui::text::CCursorRange::two(
+            egui::text::CCursor::new(x),
+            egui::text::CCursor::new(y),
+        ),
+        None => egui::text::CCursorRange::one(egui::text::CCursor::new(
+            caret.min(text.chars().count()),
+        )),
+    };
+    st.cursor.set_char_range(Some(r));
+    st.store(ctx, resp_id);
+    if editable {
+        ctx.memory_mut(|m| m.request_focus(resp_id));
+    }
+}
+
+/// 右键菜单关掉之后要“把焦点和选区还回去”的登记。
+/// 弹系统菜单会让窗口短暂失去前台激活，egui 在处理这次失焦时会把控件焦点清掉；
+/// 而 TextEdit 只在有焦点时才画选区，所以高亮就没了。只 request 一次不够
+/// （失焦事件常常晚一两帧才到，正好把你刚 request 的焦点又清掉），得盯着补几帧。
+#[derive(Clone)]
+struct SelKeep {
+    id: egui::Id,
+    /// 这个输入框的位置：只有点在框里才算“用户要重新定位光标”，
+    /// 点在菜单/别处（包括右键菜单那一串点击）不该撤掉待恢复。
+    rect: egui::Rect,
+    range: Option<egui::text::CCursorRange>,
+    until: std::time::Instant,
+}
+
+static SEL_KEEP: std::sync::Mutex<Option<SelKeep>> = std::sync::Mutex::new(None);
+
+fn sel_keep_clear() {
+    *SEL_KEEP.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+fn sel_keep_arm(ctx: &egui::Context, id: egui::Id, rect: egui::Rect) {
+    let range = egui::text_edit::TextEditState::load(ctx, id).and_then(|s| s.cursor.char_range());
+    ctx.request_repaint();
+    *SEL_KEEP.lock().unwrap_or_else(|e| e.into_inner()) = Some(SelKeep {
+        id,
+        rect,
+        range,
+        until: std::time::Instant::now() + std::time::Duration::from_secs(6),
+    });
+}
+
+/// 每帧开头补焦点和选区；用户自己动了鼠标/键盘就把登记撤掉，不再插手。
+fn sel_keep_tick(ctx: &egui::Context) {
+    let guard = SEL_KEEP.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(k) = guard.clone() else { return };
+    drop(guard);
+
+    let focused = ctx.memory(|m| m.focused());
+    let took_over = ctx.input(|i| {
+        // 左键点在框里 = 用户要取消选区、把光标挪过去，交还给 TextEdit；
+        // 点在菜单或别处不算（右键那串点击经常正好落在同一个输入框上）。
+        let clicked_here = i.events.iter().any(|e| {
+            matches!(
+                e,
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    ..
+                } if k.rect.contains(*pos)
+            )
+        });
+        let key_ev = i
+            .events
+            .iter()
+            .any(|e| matches!(e, egui::Event::Key { pressed: true, .. }));
+        clicked_here || key_ev
+    });
+    if took_over || focused.is_some_and(|f| f != k.id) {
+        sel_keep_clear();
+        return;
+    }
+    // 补的窗口过去后不再抢焦点、也不再自唤醒，但登记留着：
+    // 输入框还失焦着的话，自绘的那层高亮继续挂着，直到用户自己动它
+    if std::time::Instant::now() > k.until {
+        return;
+    }
+    // 弹系统菜单期间窗口会停帧；这里保证补的过程中一直有帧可跑，
+    // 否则失焦事件堆在缓冲里、一个重绘都等不到，高亮就补不回来了。
+    ctx.request_repaint_after(std::time::Duration::from_millis(120));
+    if focused != Some(k.id) {
+        ctx.memory_mut(|m| m.request_focus(k.id));
+    }
+    if let Some(r) = k.range {
+        if r.primary.index != r.secondary.index {
+            let mut st = egui::text_edit::TextEditState::load(ctx, k.id).unwrap_or_default();
+            let cleared = st
+                .cursor
+                .char_range()
+                .map(|c| c.primary.index == c.secondary.index)
+                .unwrap_or(true);
+            if cleared {
+                st.cursor.set_char_range(Some(r));
+                st.store(ctx, k.id);
+            }
+        }
+    }
+}
+
+/// 保选区期间、输入框已经失焦时，egui 自己不画选区（它只在 has_focus 时画）。
+/// 这里在文字之前垫一层高亮，保证「右键复制完高亮还在」这件事不依赖焦点。
+fn paint_keep_selection(ui: &egui::Ui, id: egui::Id, text: &str) {
+    let Some(k) = SEL_KEEP.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+        return;
+    };
+    if k.id != id || ui.memory(|m| m.has_focus(id)) {
+        return;
+    }
+    let Some(r) = k.range else { return };
+    let a0 = r.primary.index.min(r.secondary.index);
+    let b0 = r.primary.index.max(r.secondary.index);
+    let chars: Vec<char> = text.chars().collect();
+    if a0 >= b0 || b0 > chars.len() {
+        return;
+    }
+    let font = egui::TextStyle::Monospace.resolve(ui.style());
+    let galley = ui.fonts(|f| f.layout_no_wrap(text.to_owned(), font, pal().text));
+    let Some(row) = galley.rows.first() else { return };
+    // 空格不产生 glyph，索引会错位；对不上就不画，免得把高亮画到别的字上
+    if row.glyphs.len() != chars.len() {
+        return;
+    }
+    let x0 = row.glyphs[a0].pos.x;
+    let x1 = row.glyphs[b0 - 1].pos.x + row.glyphs[b0 - 1].advance_width;
+    // resp.rect 就是文字绘制区（TextEdit 的 margin 已算在框内），文字起点基本就是它的左边
+    let left = k.rect.left() + 0.5;
+    let cy = k.rect.center().y;
+    let half = (row.glyphs[b0 - 1].line_height * 0.5).max(8.0);
+    let sel = Rect::from_min_max(pos2(left + x0, cy - half), pos2(left + x1, cy + half));
+    let bg = if dark() {
+        Color32::from_rgb(0x2C, 0x48, 0x78)
+    } else {
+        Color32::from_rgb(0xBF, 0xD3, 0xFF)
+    };
+    ui.painter().rect_filled(sel, 2.0, bg);
+}
+
+/// 挂右键菜单：Windows 走系统原生菜单，其它平台用 egui 自绘。
+/// `prev_sel` 是这一帧渲染前（也就是右键按下之前）的选区。
+fn text_ctx_menu(
+    resp: &Response,
+    text: &mut String,
+    editable: bool,
+    prev_sel: Option<egui::text::CCursorRange>,
+) {
+    let ctx = &resp.ctx;
+    let id = resp.id;
+    let chars: Vec<char> = text.chars().collect();
+    let n = chars.len();
+    let current = if editable {
+        egui::text_edit::TextEditState::load(ctx, id).and_then(|s| s.cursor.char_range())
+    } else {
+        None
+    };
+    let nonempty = |r: egui::text::CCursorRange| r.primary.index != r.secondary.index;
+    let as_pair = |r: egui::text::CCursorRange| -> (usize, usize) {
+        (
+            r.primary.index.min(r.secondary.index).min(n),
+            r.primary.index.max(r.secondary.index).min(n),
+        )
+    };
+    // 右键按下那一下，egui 的 TextEdit 会按 any_pressed 把光标挪到点击处、顺手清掉选区，
+    // 所以右键要认"按下之前"的选区，否则剪切/复制拿到的是空的，看上去就像选中被取消了。
+    let (a, b) = if let Some(r) = current.filter(|r| nonempty(*r)) {
+        as_pair(r)
+    } else if let Some(r) = prev_sel.filter(|r| nonempty(*r)) {
+        as_pair(r)
+    } else {
+        let i = current.map(|r| r.primary.index).unwrap_or(n).min(n);
+        (i, i)
+    };
+
+    // 只在这一帧真的是右键按下时才把被清掉的选区写回去；
+    // 左键单击必须照旧"取消选区 + 把光标挪到点击处"，不能在这里拦。
+    if editable && resp.secondary_clicked() && b > a {
+        let cleared_by_right_click = current.map(|r| !nonempty(r)).unwrap_or(true);
+        if cleared_by_right_click {
+            let mut st = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
+            st.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                egui::text::CCursor::new(a),
+                egui::text::CCursor::new(b),
+            )));
+            st.store(ctx, id);
+        }
+    }
+
+    // 右键按下那帧 TextEdit 已经把选区清掉了，这一帧画出来就是"高亮没了"，
+    // 所以按下就登记保选区：下一帧起把高亮补回来（菜单开着期间也要一直挂着）。
+    if editable && resp.secondary_clicked() && b > a {
+        sel_keep_arm(ctx, id, resp.rect);
+    }
+
+    #[cfg(windows)]
+    {
+        if resp.secondary_clicked() {
+            let mut items: Vec<(&str, u32, bool)> = Vec::new();
+            if editable {
+                items.push(("剪切", CTX_CUT, b > a));
+                items.push(("复制", CTX_COPY, n > 0));
+                items.push(("粘贴", CTX_PASTE, clipboard_has_text()));
+                items.push(("-", 0, false));
+                items.push(("全选", CTX_SELECT_ALL, n > 0));
+                items.push(("清空", CTX_CLEAR, n > 0));
+            } else {
+                items.push(("复制全部", CTX_COPY, n > 0));
+            }
+            let chosen = sys_menu::popup(&items);
+            if let Some(cmd) = chosen {
+                ctx_apply(&resp.ctx, id, text, editable, &chars, a, b, cmd);
+            }
+            if editable {
+                // 系统菜单会让窗口短暂失去前台激活，egui 在处理这次失焦时清掉控件焦点，
+                // 而选区只在有焦点时绘制。这里先还一次焦点，再登记待恢复补后面几帧。
+                resp.ctx.memory_mut(|m| m.request_focus(id));
+                sel_keep_arm(&resp.ctx, id, resp.rect);
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        resp.context_menu(|ui| {
+            ui.set_min_width(86.0);
+            let hit = |ui: &mut egui::Ui, label: &str, enabled: bool| -> bool {
+                ui.add_enabled(enabled, egui::Button::new(RichText::new(label).size(12.5)))
+                    .clicked()
+            };
+            let mut picked: Option<u32> = None;
+            if editable {
+                if hit(ui, "剪切", b > a) {
+                    picked = Some(CTX_CUT);
+                }
+                if hit(ui, "复制", n > 0) {
+                    picked = Some(CTX_COPY);
+                }
+                if hit(ui, "粘贴", clipboard_has_text()) {
+                    picked = Some(CTX_PASTE);
+                }
+                ui.separator();
+                if hit(ui, "全选", n > 0) {
+                    picked = Some(CTX_SELECT_ALL);
+                }
+                if hit(ui, "清空", n > 0) {
+                    picked = Some(CTX_CLEAR);
+                }
+            } else if hit(ui, "复制全部", n > 0) {
+                picked = Some(CTX_COPY);
+            }
+            if let Some(cmd) = picked {
+                ctx_apply(ui.ctx(), id, text, editable, &chars, a, b, cmd);
+                // 菜单会抢聚焦，关掉之后把焦点还给输入框，选区才继续有高亮
+                ui.ctx().memory_mut(|m| m.request_focus(id));
+                sel_keep_arm(ui.ctx(), id, resp.rect);
+                ui.close_menu();
+            }
+        });
+    }
 }
 
 fn text_area(
@@ -2849,6 +3452,11 @@ fn text_area(
 ) -> Response {
     let id = ui.make_persistent_id(("text_area", salt));
     let focused = ui.memory(|m| m.has_focus(id));
+    let prev_sel = if read_only {
+        None
+    } else {
+        egui::text_edit::TextEditState::load(ui.ctx(), id).and_then(|s| s.cursor.char_range())
+    };
 
     let (fill, stroke) = if read_only {
         (readonly_fill(), Stroke::new(1.0_f32, pal().border))
@@ -2874,7 +3482,7 @@ fn text_area(
                 st.visuals.widgets.hovered.bg_fill = pal().scroll_handle_hover;
                 st.visuals.widgets.active.bg_fill = pal().scroll_handle_hover;
 
-                egui::ScrollArea::vertical()
+                let resp = egui::ScrollArea::vertical()
                     .id_salt(("scroll", salt))
                     .max_height(height)
                     .auto_shrink([false, false])
@@ -2890,8 +3498,16 @@ fn text_area(
                         if read_only {
                             edit = edit.interactive(false);
                         }
-                        ui.add(edit);
-                    });
+                        let r = ui.add(edit);
+                        // 只读区 interactive(false) 拿不到次键点击，垫一层点击区专门接右键
+                        if read_only {
+                            ui.interact(r.rect, id.with("ro_ctx"), Sense::click())
+                        } else {
+                            r
+                        }
+                    })
+                    .inner;
+                text_ctx_menu(&resp, text, !read_only, prev_sel);
             });
         });
     ui.allocate_response(Vec2::ZERO, Sense::hover())
@@ -3537,6 +4153,10 @@ fn install_diagnostics() {
 #[cfg(not(windows))]
 mod mica_backdrop {
     pub const MODE_COUNT: u32 = 4;
+    /// 非 Windows 没有这个系统开关，交给 egui 自己上报的主题
+    pub fn system_dark() -> Option<bool> {
+        None
+    }
     pub fn restore_mode(_saved: Option<u32>) {}
     pub fn try_apply(_verbose: bool) -> bool {
         false
@@ -3738,6 +4358,28 @@ mod mica_backdrop {
         };
         let ok = unsafe { RtlGetVersion(&mut info) } == 0;
         if ok { info.build } else { 0 }
+    }
+
+    /// 系统深浅色：HKCU\...\Themes\Personalize 的 AppsUseLightTheme（0 深色 / 1 浅色）
+    pub fn system_dark() -> Option<bool> {
+        let sub: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize\0"
+            .encode_utf16()
+            .collect();
+        let val: Vec<u16> = "AppsUseLightTheme\0".encode_utf16().collect();
+        let mut data: u32 = 0;
+        let mut size = size_of::<u32>() as u32;
+        let hr = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                sub.as_ptr(),
+                val.as_ptr(),
+                RRF_RT_REG_DWORD,
+                std::ptr::null_mut(),
+                &mut data as *mut u32 as *mut c_void,
+                &mut size,
+            )
+        };
+        if hr == 0 { Some(data == 0) } else { None }
     }
 
     /// 系统「透明效果」开关（关掉时 Mica 不绘制）
