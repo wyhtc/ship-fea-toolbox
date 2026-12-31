@@ -1,0 +1,192 @@
+--- a/src/directx_renderer.rs
++++ b/src/directx_renderer.rs
+@@ -1227,10 +1227,10 @@
+         buffer_size: usize,
+         blend_state: ID3D11BlendState,
+     ) -> Result<Self> {
+-        let vertex =
+-            create_vertex_shader(device, shader_bytes(shader_module, ShaderStage::Vertex)?)?;
+-        let fragment =
+-            create_fragment_shader(device, shader_bytes(shader_module, ShaderStage::Fragment)?)?;
++        let vertex_bytes = shader_bytes(shader_module, ShaderStage::Vertex)?;
++        let vertex = create_vertex_shader(device, &vertex_bytes)?;
++        let fragment_bytes = shader_bytes(shader_module, ShaderStage::Fragment)?;
++        let fragment = create_fragment_shader(device, &fragment_bytes)?;
+ 
+         Ok(PipelineState {
+             vertex,
+@@ -1327,14 +1327,10 @@
+ 
+ impl OpaqueQuadPipeline {
+     fn new(device: &ID3D11Device) -> Result<Self> {
+-        let vertex = create_vertex_shader(
+-            device,
+-            shader_bytes(ShaderModule::OpaqueQuad, ShaderStage::Vertex)?,
+-        )?;
+-        let fragment = create_fragment_shader(
+-            device,
+-            shader_bytes(ShaderModule::OpaqueQuad, ShaderStage::Fragment)?,
+-        )?;
++        let vertex_bytes = shader_bytes(ShaderModule::OpaqueQuad, ShaderStage::Vertex)?;
++        let vertex = create_vertex_shader(device, &vertex_bytes)?;
++        let fragment_bytes = shader_bytes(ShaderModule::OpaqueQuad, ShaderStage::Fragment)?;
++        let fragment = create_fragment_shader(device, &fragment_bytes)?;
+         Ok(OpaqueQuadPipeline {
+             vertex,
+             fragment,
+@@ -1794,7 +1790,7 @@
+         };
+     }
+ 
+-    pub(crate) fn shader_bytes(module: ShaderModule, stage: ShaderStage) -> Result<&'static [u8]> {
++    pub(crate) fn shader_bytes(module: ShaderModule, stage: ShaderStage) -> Result<Vec<u8>> {
+         let bytes: &'static [u8] = match (module, stage) {
+             (ShaderModule::Quad, ShaderStage::Vertex) => compiled_shader!("quad_vs"),
+             (ShaderModule::Quad, ShaderStage::Fragment) => compiled_shader!("quad_ps"),
+@@ -1825,11 +1821,141 @@
+                 compiled_shader!("polychrome_sprite_ps")
+             }
+         };
+-        // The build script emits empty placeholders when it cannot run fxc.exe.
+-        anyhow::ensure!(
+-            !bytes.is_empty(),
+-            "gpui_renderer_d3d11 was built without compiled shaders; see build.rs"
++        // build.rs 在拿不到 fxc.exe 时（非 Windows 主机交叉编译）会写空的占位文件，
++        // 这里改为调用系统自带的 d3dcompiler_47.dll 现场编译同一份 HLSL 源码。
++        if bytes.is_empty() {
++            return compile_shader_at_runtime(module, stage);
++        }
++        Ok(bytes.to_vec())
++    }
++
++    fn shader_name(module: ShaderModule) -> &'static str {
++        match module {
++            ShaderModule::Quad => "quad",
++            ShaderModule::OpaqueQuad => "opaque_quad",
++            ShaderModule::Shadow => "shadow",
++            ShaderModule::Underline => "underline",
++            ShaderModule::PathTile => "path_tile",
++            ShaderModule::MonochromeSprite => "monochrome_sprite",
++            ShaderModule::SubpixelSprite => "subpixel_sprite",
++            ShaderModule::PolychromeSprite => "polychrome_sprite",
++        }
++    }
++
++    /// 用系统 d3dcompiler_47.dll 把 src/shaders.hlsl 编译成 DXBC 字节码。
++    #[cfg(target_os = "windows")]
++    fn compile_shader_at_runtime(module: ShaderModule, stage: ShaderStage) -> Result<Vec<u8>> {
++        use std::ffi::c_void;
++
++        type D3DCompileFn = unsafe extern "system" fn(
++            *const c_void, // pSrcData
++            usize,        // SrcDataSize
++            *const u8,    // pSourceName
++            *const c_void, // pDefines
++            *const c_void, // pInclude
++            *const u8,    // pEntrypoint
++            *const u8,    // pTarget
++            u32,          // Flags1
++            u32,          // Flags2
++            *mut *mut c_void, // ppCode (ID3DBlob)
++            *mut *mut c_void, // ppErrorMsgs (ID3DBlob)
++        ) -> i32;
++
++        unsafe extern "system" {
++            fn LoadLibraryW(name: *const u16) -> *mut c_void;
++            fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
++        }
++
++        let source: &[u8] = include_bytes!("shaders.hlsl");
++        let entry = format!(
++            "{}_{}",
++            shader_name(module),
++            match stage {
++                ShaderStage::Vertex => "vertex",
++                ShaderStage::Fragment => "fragment",
++            }
+         );
+-        Ok(bytes)
++        let profile: &str = match stage {
++            ShaderStage::Vertex => "vs_4_1",
++            ShaderStage::Fragment => "ps_4_1",
++        };
++
++        let lib_name: Vec<u16> = "d3dcompiler_47.dll\u{0}".encode_utf16().collect();
++        unsafe {
++            let lib = LoadLibraryW(lib_name.as_ptr());
++            anyhow::ensure!(!lib.is_null(), "加载 d3dcompiler_47.dll 失败");
++            let proc = GetProcAddress(lib, c"D3DCompile".as_ptr() as *const u8);
++            anyhow::ensure!(!proc.is_null(), "d3dcompiler_47.dll 中没有 D3DCompile");
++            let compile: D3DCompileFn = std::mem::transmute(proc);
++
++            let mut entry_z = entry.into_bytes();
++            entry_z.push(0);
++            let mut profile_z = profile.as_bytes().to_vec();
++            profile_z.push(0);
++
++            let mut code: *mut c_void = std::ptr::null_mut();
++            let mut errs: *mut c_void = std::ptr::null_mut();
++            let hr = compile(
++                source.as_ptr() as *const c_void,
++                source.len(),
++                std::ptr::null(),
++                std::ptr::null(),
++                std::ptr::null(),
++                entry_z.as_ptr(),
++                profile_z.as_ptr(),
++                0,
++                0,
++                &mut code,
++                &mut errs,
++            );
++            if hr < 0 || code.is_null() {
++                let msg = if errs.is_null() {
++                    String::new()
++                } else {
++                    let text = blob_slice(errs);
++                    let text = String::from_utf8_lossy(text).to_string();
++                    blob_release(errs);
++                    text
++                };
++                anyhow::bail!("HLSL 编译失败（HRESULT {hr:#x}）：{msg}");
++            }
++            let bytes = blob_slice(code).to_vec();
++            blob_release(code);
++            Ok(bytes)
++        }
++    }
++
++    #[cfg(target_os = "windows")]
++    unsafe fn blob_vtable(blob: *mut std::ffi::c_void) -> *mut *mut std::ffi::c_void {
++        unsafe { *(blob as *mut *mut *mut std::ffi::c_void) }
++    }
++
++    #[cfg(target_os = "windows")]
++    unsafe fn blob_slice(blob: *mut std::ffi::c_void) -> &'static [u8] {
++        use std::ffi::c_void;
++        unsafe {
++            let vt = blob_vtable(blob);
++            let get_ptr: unsafe extern "system" fn(*mut c_void) -> *mut c_void =
++                std::mem::transmute(*vt.add(3));
++            let get_size: unsafe extern "system" fn(*mut c_void) -> usize =
++                std::mem::transmute(*vt.add(4));
++            std::slice::from_raw_parts(get_ptr(blob) as *const u8, get_size(blob))
++        }
++    }
++
++    #[cfg(target_os = "windows")]
++    unsafe fn blob_release(blob: *mut std::ffi::c_void) {
++        use std::ffi::c_void;
++        unsafe {
++            let vt = blob_vtable(blob);
++            let release: unsafe extern "system" fn(*mut c_void) -> u32 =
++                std::mem::transmute(*vt.add(2));
++            release(blob);
++        }
++    }
++
++    #[cfg(not(target_os = "windows"))]
++    fn compile_shader_at_runtime(_module: ShaderModule, _stage: ShaderStage) -> Result<Vec<u8>> {
++        anyhow::bail!("非 Windows 主机没有预编译着色器，且无 d3dcompiler 可用")
+     }
+ }

@@ -1,0 +1,37 @@
+[package]
+name = "ship-fea-gpui-preview"
+version = "0.1.0"
+edition = "2021"
+description = "船舶有限元工具箱 GPUI 界面原型（只做外观与交互，不含计算逻辑）"
+
+# 独立工程：不并入主 crate 的包，避免互相影响
+[workspace]
+
+[dependencies]
+gpui = { path = "vendor/gpui", default-features = false, features = ["font-kit", "wayland", "x11"] }
+gpui_platform = "0.3.0"
+
+# debug-assertions 保持开启，这样 d3d11 后端走运行时编译着色器（交叉编译没有 fxc.exe）；
+# 同时开 O2 与去掉调试信息，保证 4K 下流畅且体积可控。
+[profile.shipui]
+inherits = "dev"
+opt-level = 2
+debug = 0
+debug-assertions = true
+
+[profile.release]
+opt-level = 2
+debug = false
+lto = false
+codegen-units = 16
+
+[[bin]]
+name = "ship_fea_gpui_preview"
+path = "src/main.rs"
+
+# gpui_platform 会把 crates.io 的 gpui 拉回来并重新打开 windows-manifest（需要 llvm-rc + clang-cl），
+# 本机交叉编译没有 LLVM 工具链，故统一指向 vendor 里的副本（默认特性已去掉 windows-manifest）。
+[patch.crates-io]
+gpui = { path = "vendor/gpui" }
+gpui_platform = { path = "vendor/gpui_platform" }
+gpui_renderer_d3d11 = { path = "vendor/gpui_renderer_d3d11" }
