@@ -364,6 +364,249 @@ pub fn convert_longitudinal(
     })
 }
 
+// ==================== 五、PATRAN 螺栓力转换 ====================
+
+/// PATRAN 节点编号上限（超出会被导入拒绝）
+pub const BOLT_NODE_MAX: i64 = 9_999_999;
+
+/// Excel 复制出来的螺栓力表格里认得的列
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum BoltCol {
+    No,
+    ForceX,
+    ForceY,
+    Radial,
+}
+
+/// 表头单元格 → 列语义。大小写、点号、空格、括号里的单位都不参与判断。
+fn bolt_header_col(cell: &str) -> Option<BoltCol> {
+    let lower = cell.trim().to_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    let head: String = lower
+        .chars()
+        .take_while(|c| !matches!(c, '(' | '（'))
+        .filter(|c| !matches!(c, ' ' | '.' | ':' | '：' | '_' | '\t' | '．'))
+        .collect();
+    if head.is_empty() {
+        return None;
+    }
+    if head == "no" || head == "node" || head == "序号" || head == "编号" {
+        return Some(BoltCol::No);
+    }
+    if head.starts_with("fx") {
+        return Some(BoltCol::ForceX);
+    }
+    if head.starts_with("fy") {
+        return Some(BoltCol::ForceY);
+    }
+    if head == "r" || head.starts_with("ri") || head.starts_with("rz") || head == "径向" || head == "径向力" {
+        return Some(BoltCol::Radial);
+    }
+    None
+}
+
+/// 一行拆成单元格：Excel 粘贴是制表符分隔，手打或从网页复制则可能是多空格
+fn bolt_cells(line: &str) -> Vec<String> {
+    let raw: Vec<&str> = if line.contains('\t') {
+        line.split('\t').collect()
+    } else {
+        line.split_whitespace().collect()
+    };
+    raw.into_iter().map(|c| c.trim().to_string()).collect()
+}
+
+/// 一行螺栓力：节点号由「起始节点 + 行序」算出，三个分量保留数字文本，便于在界面里手改
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BoltRow {
+    pub node: String,
+    pub fx: String,
+    pub fy: String,
+    pub rz: String,
+}
+
+/// 解析结果，顺带告诉界面认到了哪些列、跳过了几行
+#[derive(Clone, Debug, Default)]
+pub struct BoltParsed {
+    pub rows: Vec<BoltRow>,
+    pub has_no: bool,
+    pub has_header: bool,
+    /// 表头里没出现、按 0 补齐的分量名
+    pub missing: Vec<&'static str>,
+    /// 非数字、表头行以外的说明行被跳过多少条
+    pub skipped: usize,
+}
+
+/// 把 Excel 表格转成螺栓力行。`start_node` 是第一行数据的节点号，之后逐行 +1。
+pub fn parse_bolt_force(raw: &str, start_node: i64) -> Result<BoltParsed, String> {
+    if !(1..=BOLT_NODE_MAX).contains(&start_node) {
+        return Err(format!("起始节点编号需在 1–{BOLT_NODE_MAX} 之间"));
+    }
+    let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
+    if lines.is_empty() {
+        return Err("还没有数据，请把 Excel 中的表格复制粘贴进来".to_string());
+    }
+
+    // 第一行：能认出表头关键字就当表头；认不出且全是数字，按位置推断列
+    let first = bolt_cells(lines[0]);
+    let mut cols: Vec<Option<BoltCol>> = first.iter().map(|c| bolt_header_col(c)).collect();
+    let has_header = cols.iter().any(|c| c.is_some());
+    let (order, data_start): (Vec<BoltCol>, usize) = if has_header {
+        (
+            cols.iter().flatten().copied().collect(),
+            1,
+        )
+    } else {
+        // 没有表头：4 列按 Excel 上的 No. / Ri / Fxi / Fyi 顺序，3 列按 Fxi / Fyi / Ri
+        match first.len() {
+            4 => (
+                vec![
+                    BoltCol::No,
+                    BoltCol::Radial,
+                    BoltCol::ForceX,
+                    BoltCol::ForceY,
+                ],
+                0,
+            ),
+            3 => (
+                vec![BoltCol::ForceX, BoltCol::ForceY, BoltCol::Radial],
+                0,
+            ),
+            n => {
+                return Err(format!(
+                    "没认出表头（这行有 {n} 列）。请连同表头 No. / Ri(kN) / Fxi(kN) / Fyi(kN) 一起复制"
+                ))
+            }
+        }
+    };
+    if !has_header {
+        cols = order.iter().map(|c| Some(*c)).collect();
+    }
+    let has_no = order.contains(&BoltCol::No);
+
+    let mut missing: Vec<&'static str> = Vec::new();
+    if !order.contains(&BoltCol::ForceX) {
+        missing.push("Fxi(kN)");
+    }
+    if !order.contains(&BoltCol::ForceY) {
+        missing.push("Fyi(kN)");
+    }
+    if !order.contains(&BoltCol::Radial) {
+        missing.push("Ri(kN)");
+    }
+
+    let num_at = |cells: &[String], col: BoltCol| -> String {
+        cols.iter()
+            .position(|c| *c == Some(col))
+            .and_then(|p| cells.get(p))
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default()
+    };
+
+    let mut skipped = 0usize;
+    let mut body: Vec<(Option<f64>, String, String, String)> = Vec::new();
+    for line in lines.iter().skip(data_start) {
+        let cells = bolt_cells(line);
+        let fx_raw = num_at(&cells, BoltCol::ForceX);
+        let fy_raw = num_at(&cells, BoltCol::ForceY);
+        let rz_raw = num_at(&cells, BoltCol::Radial);
+        let no_raw = num_at(&cells, BoltCol::No);
+
+        // 有 No. 列时编号必须是数字，否则多半是"合计/说明"行
+        if has_no && parse_f64(&no_raw).is_none() {
+            skipped += 1;
+            continue;
+        }
+        // 三个分量至少有一个数字，且非空格都必须是合法数字
+        let mut ok = true;
+        let mut has_value = false;
+        for v in [&fx_raw, &fy_raw, &rz_raw] {
+            if v.is_empty() {
+                continue;
+            }
+            if parse_f64(v).is_none() {
+                ok = false;
+                break;
+            }
+            has_value = true;
+        }
+        if !ok || !has_value {
+            skipped += 1;
+            continue;
+        }
+        body.push((parse_f64(&no_raw), fx_raw, fy_raw, rz_raw));
+    }
+    if body.is_empty() {
+        return Err("没有解析到有效数据行，请检查是不是复制了表头却没复制数据".to_string());
+    }
+
+    // 带 No. 列时按 No. 升序排（Excel 里排乱了也能对回节点顺序）
+    if has_no && body.iter().all(|r| r.0.is_some()) {
+        body.sort_by(|a, b| {
+            a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)
+        });
+    }
+
+    let count = body.len() as i64;
+    let last_node = start_node + count - 1;
+    if last_node > BOLT_NODE_MAX {
+        return Err(format!(
+            "节点编号会超出上限 {BOLT_NODE_MAX}（共 {count} 行），请把起始节点改小"
+        ));
+    }
+
+    let rows = body
+        .into_iter()
+        .enumerate()
+        .map(|(i, (_, fx, fy, rz))| BoltRow {
+            node: (start_node + i as i64).to_string(),
+            fx: bolt_num(&fx),
+            fy: bolt_num(&fy),
+            rz: bolt_num(&rz),
+        })
+        .collect();
+
+    Ok(BoltParsed {
+        rows,
+        has_no,
+        has_header,
+        missing,
+        skipped,
+    })
+}
+
+/// 空单元格按 0 补，其余保留用户填写的数字文本（Excel 里的 -29.0 不会被改写成 -29）
+fn bolt_num(cell: &str) -> String {
+    let t = cell.trim();
+    if t.is_empty() {
+        "0".to_string()
+    } else {
+        t.to_string()
+    }
+}
+
+/// 导出成 PARTRAN 能直接读的 csv：`Node 130001,<-25.9, 34.5, -42.400002>`，CRLF 换行、无表头
+pub fn bolts_to_csv(rows: &[BoltRow]) -> String {
+    let mut out = String::with_capacity(rows.len() * 40 + 8);
+    for r in rows {
+        out.push_str("Node ");
+        out.push_str(r.node.trim());
+        out.push_str(",<");
+        for (i, v) in [r.fx.as_str(), r.fy.as_str(), r.rz.as_str()]
+            .iter()
+            .enumerate()
+        {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(bolt_num(v).as_str());
+        }
+        out.push_str(">\r\n");
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -489,5 +732,94 @@ mod tests {
         assert_eq!((b2.tc, b2.tnet), (1.5, 0.0));
 
         assert!(plate_net(0.0, CorrosionMode::Berthing).is_none());
+    }
+
+    #[test]
+    fn bolt_parse_with_header() {
+        // 用户 Excel 复制出来的原始形态：制表符分隔、数值后带空格
+        let raw = "No.\tRi(kN)\tFxi(kN)\tFyi(kN)\n\
+                   1\t18.2 \t-29.0 \t-38.5 \n\
+                   2\t22.5 \t-29.0 \t-38.5 \n";
+        let p = parse_bolt_force(raw, 130001).unwrap();
+        assert_eq!(p.rows.len(), 2);
+        assert!(p.has_header && p.has_no);
+        assert!(p.missing.is_empty());
+        assert_eq!(p.rows[0].node, "130001");
+        assert_eq!(
+            (
+                p.rows[0].fx.as_str(),
+                p.rows[0].fy.as_str(),
+                p.rows[0].rz.as_str()
+            ),
+            ("-29.0", "-38.5", "18.2")
+        );
+        assert_eq!(p.rows[1].node, "130002");
+        let csv = bolts_to_csv(&p.rows);
+        assert_eq!(
+            csv.lines().next().unwrap(),
+            "Node 130001,<-29.0, -38.5, 18.2>"
+        );
+        assert!(csv.ends_with("\r\n"));
+    }
+
+    #[test]
+    fn bolt_missing_columns_default_zero() {
+        let raw = "No.\tFxi(kN)\n1\t-29.0\n2\t-30.5\n";
+        let p = parse_bolt_force(raw, 1).unwrap();
+        assert_eq!(p.missing, vec!["Fyi(kN)", "Ri(kN)"]);
+        assert_eq!(p.rows[0].fy, "0");
+        assert_eq!(p.rows[0].rz, "0");
+        assert_eq!(
+            bolts_to_csv(&p.rows[0..1]).trim_end(),
+            "Node 1,<-29.0, 0, 0>"
+        );
+    }
+
+    #[test]
+    fn bolt_sorts_by_no() {
+        let raw = "No.\tRi(kN)\tFxi(kN)\tFyi(kN)\n\
+                   3\t30\t-1\t-2\n\
+                   1\t10\t-1\t-2\n\
+                   2\t20\t-1\t-2\n";
+        let p = parse_bolt_force(raw, 900).unwrap();
+        assert_eq!(p.rows.len(), 3);
+        assert_eq!(p.rows[0].node, "900");
+        assert_eq!(p.rows[0].rz, "10");
+        assert_eq!(p.rows[2].node, "902");
+        assert_eq!(p.rows[2].rz, "30");
+    }
+
+    #[test]
+    fn bolt_without_header_uses_column_order() {
+        // 4 列无表头：No. / Ri / Fxi / Fyi
+        let raw = "1\t18.2\t-29.0\t-38.5\n2\t22.5\t-29.0\t-38.5\n";
+        let p = parse_bolt_force(raw, 1).unwrap();
+        assert_eq!(p.rows.len(), 2);
+        assert!(!p.has_header);
+        assert_eq!(p.rows[1].node, "2");
+        assert_eq!(p.rows[1].rz, "22.5");
+        assert_eq!(p.rows[1].fx, "-29.0");
+    }
+
+    #[test]
+    fn bolt_skips_total_rows() {
+        let raw = "No.\tRi(kN)\tFxi(kN)\tFyi(kN)\n\
+                   1\t18.2\t-29\t-38.5\n\
+                   合计\t18.2\t-29\t-38.5\n\
+                   2\t22.5\t-29\t-38.5\n";
+        let p = parse_bolt_force(raw, 1).unwrap();
+        assert_eq!(p.rows.len(), 2);
+        assert_eq!(p.skipped, 1);
+        assert_eq!(p.rows[1].node, "2");
+    }
+
+    #[test]
+    fn bolt_rejects_bad_input() {
+        assert!(parse_bolt_force("", 1).is_err());
+        assert!(parse_bolt_force("No.\tRi(kN)\n1\t2\n", 0).is_err());
+        assert!(parse_bolt_force("说明文字\n1 2 3 4 5\n", 1).is_err());
+        // 起始节点太靠后，最后一行会越界
+        let raw = "No.\tRi(kN)\tFxi(kN)\tFyi(kN)\n1\t1\t1\t1\n2\t2\t2\t2\n";
+        assert!(parse_bolt_force(raw, BOLT_NODE_MAX).is_err());
     }
 }

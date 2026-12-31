@@ -596,19 +596,21 @@ const SIDEBAR_BOTTOM_H: f32 = 244.0;
 const UI_FONT: &[u8] = include_bytes!("../assets/font_shipfea.otf");
 
 // ==================== 页面 ====================
-const PAGES: [&str; 5] = [
+const PAGES: [&str; 6] = [
     "线型坐标提取",
     "球扁钢等效",
     "锚泊板厚计算",
     "分力计算器",
     "螺栓有效面积",
+    "螺栓力转换",
 ];
-const PAGE_SUBS: [&str; 5] = [
+const PAGE_SUBS: [&str; 6] = [
     "PATRAN 水线面 / 横剖面 / 纵剖面坐标批量换算",
     "球扁钢按 CSR 规则等效为角钢，直接给出建模尺寸",
     "锚泊工况的腐蚀余量折算净板厚",
     "按夹角把合力分解为水平 / 垂直分力",
     "常用粗牙螺纹的有效直径与螺纹处有效面积",
+    "Excel 螺栓力表格 → PATRAN 可导入的 CSV",
 ];
 
 #[derive(Clone, Copy, PartialEq)]
@@ -618,14 +620,16 @@ enum Icon {
     Bulb,
     Lines,
     Bolt,
+    BoltForce,
 }
 
-const ICONS: [Icon; 5] = [
+const ICONS: [Icon; 6] = [
     Icon::Lines,
     Icon::Bulb,
     Icon::Plate,
     Icon::Force,
     Icon::Bolt,
+    Icon::BoltForce,
 ];
 
 #[derive(Clone, Copy)]
@@ -674,6 +678,33 @@ impl Default for BulbState {
             h: "200".to_string(),
             t: "10".to_string(),
             mode: 0,
+        }
+    }
+}
+
+/// PATRAN 螺栓力转换：原始 Excel 文本、起始节点、转换后的可编辑行
+struct BoltForceState {
+    raw: String,
+    /// 起始节点编号（第一行数据用这个号，之后逐行 +1）
+    start: String,
+    rows: Vec<logic::BoltRow>,
+    /// 上一次转换的附加说明（缺哪些列、跳过几行）
+    note: String,
+    /// 解析或导出失败的原因，红字显示
+    error: String,
+    /// 最近一次导出的文件路径
+    last_saved: String,
+}
+
+impl Default for BoltForceState {
+    fn default() -> Self {
+        Self {
+            raw: String::new(),
+            start: String::new(),
+            rows: Vec::new(),
+            note: String::new(),
+            error: String::new(),
+            last_saved: String::new(),
         }
     }
 }
@@ -777,6 +808,7 @@ struct App {
     force: ForceState,
     plate: PlateState,
     bulb: BulbState,
+    bolts: BoltForceState,
     lines: LinesState,
     status: String,
     tone: Tone,
@@ -834,6 +866,7 @@ impl App {
             force: ForceState::default(),
             plate: PlateState::default(),
             bulb: BulbState::default(),
+            bolts: BoltForceState::default(),
             lines: LinesState::default(),
             status: "就绪".to_string(),
             tone: Tone::Ok,
@@ -1008,7 +1041,7 @@ impl App {
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
                             ui.add_space(16.0);
-                            ui.label(RichText::new("Ctrl+1…5 切换模块").size(10.5).color(pal().faint));
+                            ui.label(RichText::new("Ctrl+1…6 切换模块").size(10.5).color(pal().faint));
                         });
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
@@ -1474,6 +1507,305 @@ impl App {
                     .color(pal().faint),
             );
         });
+    }
+
+    // ---------- 页 6：PATRAN 螺栓力转换 ----------
+    fn page_bolt_force(&mut self, ui: &mut egui::Ui) {
+        let mut do_convert = false;
+        let mut do_clear = false;
+        let mut do_export = false;
+        let mut do_sample = false;
+        let mut status: Option<(String, Tone)> = None;
+        let page_h = ui.available_height();
+        {
+            let st = &mut self.bolts;
+
+            // 顶部提示：PATRAN 里没定义过这些节点，导入会直接失败
+            egui::Frame::none()
+                .fill(pal().accent_light)
+                .rounding(Rounding::same(9.0))
+                .inner_margin(Margin::symmetric(14.0, 9.0))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        let (dot, _) = ui.allocate_exact_size(vec2(10.0, 14.0), Sense::hover());
+                        ui.painter().circle_filled(
+                            pos2(dot.left() + 4.0, dot.center().y),
+                            3.5,
+                            pal().accent,
+                        );
+                        ui.label(
+                            RichText::new("请先在 PATRAN 中定义好螺栓的节点编号，以防导入失败")
+                                .size(12.5)
+                                .color(pal().accent),
+                        );
+                    });
+                });
+            ui.add_space(10.0);
+
+            card(ui, (16.0, 13.0), |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.label(RichText::new("输入数据").size(14.5).color(pal().text));
+                        ui.label(
+                            RichText::new(
+                                "从 Excel 直接复制，连表头一起粘贴；列顺序不限，缺的力分量按 0 补",
+                            )
+                            .size(12.0)
+                            .color(pal().muted),
+                        );
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        do_sample = chip(ui, "填充示例");
+                    });
+                });
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(220.0);
+                        labeled_field(ui, "起始节点编号", &mut st.start);
+                    });
+                    ui.add_space(18.0);
+                    ui.vertical(|ui| {
+                        ui.add_space(34.0);
+                        ui.label(
+                            RichText::new("第一行数据用这个节点号，之后逐行 +1（例如 130001）")
+                                .size(11.5)
+                                .color(pal().muted),
+                        );
+                        let range = if st.rows.is_empty() {
+                            "转换后这里显示节点的起止范围".to_string()
+                        } else {
+                            let first = st.rows.first().map(|r| r.node.clone()).unwrap_or_default();
+                            let last = st.rows.last().map(|r| r.node.clone()).unwrap_or_default();
+                            format!("共 {} 行 → 节点 {} – {}", st.rows.len(), first, last)
+                        };
+                        ui.label(RichText::new(range).size(11.5).color(pal().faint));
+                    });
+                });
+                ui.add_space(10.0);
+                text_area(
+                    ui,
+                    &mut st.raw,
+                    104.0,
+                    false,
+                    "在此粘贴 Excel 螺栓力表格（Ctrl+V）\n表头形如 No. / Ri(kN) / Fxi(kN) / Fyi(kN)，可省略任意力分量列",
+                    "bolt_raw",
+                );
+            });
+
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if primary_button(ui, "开始转换").clicked() {
+                    do_convert = true;
+                }
+                if secondary_button(ui, "一键清空").clicked() {
+                    do_clear = true;
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if primary_button(ui, "导出螺栓力").clicked() {
+                        do_export = true;
+                    }
+                    if !st.rows.is_empty() {
+                        ui.add_space(12.0);
+                        ui.label(
+                            RichText::new(format!("共 {} 个点", st.rows.len()))
+                                .size(11.5)
+                                .color(pal().faint),
+                        );
+                    }
+                });
+            });
+
+            ui.add_space(10.0);
+            card(ui, (16.0, 13.0), |ui| {
+                card_header(
+                    ui,
+                    "转换结果",
+                    Some("数值可直接改，导出以当前内容为准"),
+                    Some(
+                        RichText::new(format!("共 {} 个点", st.rows.len()))
+                            .size(12.0)
+                            .color(pal().muted)
+                            .into(),
+                    ),
+                );
+                ui.add_space(8.0);
+
+                if !st.error.is_empty() {
+                    ui.label(RichText::new(st.error.clone()).size(12.0).color(warn_color()));
+                    ui.add_space(6.0);
+                } else if !st.note.is_empty() {
+                    ui.label(RichText::new(st.note.clone()).size(11.5).color(pal().muted));
+                    ui.add_space(6.0);
+                }
+
+                // 表格区用不透明底色和卡片分出层次，不靠细描边
+                let area_w = ui.available_width();
+                let inner_w = (area_w - 20.0).max(240.0);
+                let table_bg = if dark() {
+                    pal().diagram_bg
+                } else {
+                    pal().readonly_bg
+                };
+                egui::Frame::none()
+                    .fill(table_bg)
+                    .rounding(Rounding::same(8.0))
+                    .inner_margin(Margin::symmetric(10.0, 9.0))
+                    .show(ui, |ui| {
+                        ui.set_min_width(inner_w);
+                        let gap = 6.0;
+                        let node_w = 110.0;
+                        let val_w = (((inner_w - 8.0 - node_w - gap * 3.0) / 3.0).min(240.0))
+                            .max(90.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            bolt_head(ui, "节点号", node_w);
+                            bolt_head(ui, "Fxi（kN）", val_w);
+                            bolt_head(ui, "Fyi（kN）", val_w);
+                            bolt_head(ui, "Ri（kN）", val_w);
+                        });
+                        ui.add_space(6.0);
+                        if st.rows.is_empty() {
+                            ui.allocate_ui_with_layout(
+                                vec2(inner_w, 104.0),
+                                Layout::top_down(Align::Min),
+                                |ui| {
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new(
+                                            "转换结果将显示在这里，转换后可直接改数值再导出",
+                                        )
+                                        .size(12.5)
+                                        .color(pal().faint),
+                                    );
+                                },
+                            );
+                        } else {
+                            // 结果表按整页剩余高度定长（窗口够高就多露几行），框内滚动
+                            let table_h = (page_h - 430.0).clamp(200.0, 460.0);
+                            egui::ScrollArea::vertical()
+                                .id_salt("bolt_rows")
+                                .max_height(table_h)
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    for (i, r) in st.rows.iter_mut().enumerate() {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = gap;
+                                            bolt_cell(ui, &mut r.node, node_w, "node", i);
+                                            bolt_cell(ui, &mut r.fx, val_w, "fx", i);
+                                            bolt_cell(ui, &mut r.fy, val_w, "fy", i);
+                                            bolt_cell(ui, &mut r.rz, val_w, "rz", i);
+                                        });
+                                        ui.add_space(4.0);
+                                    }
+                                });
+                        }
+                    });
+            });
+        }
+
+        if do_sample {
+            let st = &mut self.bolts;
+            let sample = bolt_sample();
+            if !st.raw.trim().is_empty() && !st.raw.ends_with('\n') {
+                st.raw.push('\n');
+            }
+            st.raw.push_str(sample);
+            if st.start.trim().is_empty() {
+                st.start = "130001".to_string();
+            }
+            status = Some((
+                "已填入示例数据，可直接点击“开始转换”试用".to_string(),
+                Tone::Ok,
+            ));
+        }
+        if do_clear {
+            let st = &mut self.bolts;
+            st.raw.clear();
+            st.start.clear();
+            st.rows.clear();
+            st.note.clear();
+            st.error.clear();
+            st.last_saved.clear();
+            status = Some(("已清空".to_string(), Tone::Neutral));
+        }
+        if do_convert {
+            let st = &mut self.bolts;
+            match logic::parse_int(&st.start) {
+                None => {
+                    st.rows.clear();
+                    st.note.clear();
+                    st.error = "请先填写起始节点编号（例如 130001）".to_string();
+                    status = Some(("还没有起始节点编号".to_string(), Tone::Neutral));
+                }
+                Some(n) => match logic::parse_bolt_force(&st.raw, n) {
+                    Ok(p) => {
+                        let mut notes: Vec<String> = Vec::new();
+                        if !p.has_header {
+                            notes.push("未识别到表头，已按列顺序解析".to_string());
+                        }
+                        if !p.missing.is_empty() {
+                            notes.push(format!("缺少 {} 列，已按 0 补", p.missing.join(" / ")));
+                        }
+                        if p.skipped > 0 {
+                            notes.push(format!("跳过 {} 行非数字数据", p.skipped));
+                        }
+                        let first = p.rows.first().map(|r| r.node.clone()).unwrap_or_default();
+                        let last = p.rows.last().map(|r| r.node.clone()).unwrap_or_default();
+                        let count = p.rows.len();
+                        st.rows = p.rows;
+                        st.error.clear();
+                        st.note = notes.join("；");
+                        status = Some((
+                            format!("已转换 {count} 行，节点 {first} – {last}"),
+                            Tone::Ok,
+                        ));
+                    }
+                    Err(msg) => {
+                        st.rows.clear();
+                        st.note.clear();
+                        st.error = msg;
+                        status = Some(("转换失败，请检查原始数据".to_string(), Tone::Neutral));
+                    }
+                },
+            }
+        }
+        if do_export {
+            let st = &mut self.bolts;
+            if st.rows.is_empty() {
+                status = Some((
+                    "还没有可导出的数据，先点“开始转换”".to_string(),
+                    Tone::Neutral,
+                ));
+            } else {
+                let csv = logic::bolts_to_csv(&st.rows);
+                let first = st.rows.first().map(|r| r.node.clone()).unwrap_or_default();
+                let name = format!("bolt_force_{first}.csv");
+                match file_dialog::save_csv(&name) {
+                    None => {
+                        status = Some(("已取消导出".to_string(), Tone::Neutral));
+                    }
+                    Some(path) => match std::fs::write(&path, csv.as_bytes()) {
+                        Ok(_) => {
+                            st.last_saved = path.display().to_string();
+                            status = Some((
+                                format!("已导出 {} 行 → {}", st.rows.len(), path.display()),
+                                Tone::Ok,
+                            ));
+                        }
+                        Err(e) => {
+                            st.error = format!("写入失败：{e}");
+                            status = Some(("导出失败".to_string(), Tone::Neutral));
+                        }
+                    },
+                }
+            }
+        }
+        if let Some((msg, tone)) = status {
+            self.set_status(msg, tone);
+        }
     }
 
     // ---------- 页 3：球扁钢等效角钢 ----------
@@ -2148,6 +2480,9 @@ impl eframe::App for App {
             if i.consume_key(egui::Modifiers::CTRL, egui::Key::Num5) {
                 jump = Some(4);
             }
+            if i.consume_key(egui::Modifiers::CTRL, egui::Key::Num6) {
+                jump = Some(5);
+            }
             if i.consume_key(egui::Modifiers::CTRL, egui::Key::Enter) {
                 self.lines.pending_convert = true;
             }
@@ -2236,7 +2571,8 @@ impl eframe::App for App {
                                 1 => self.page_bulb(ui),
                                 2 => self.page_plate(ui),
                                 3 => self.page_force(ui),
-                                _ => self.page_bolts(ui),
+                                4 => self.page_bolts(ui),
+                                _ => self.page_bolt_force(ui),
                             }
                         });
                 });
@@ -2458,6 +2794,80 @@ fn corrosion_rule_short(mode: logic::CorrosionMode) -> &'static str {
 
 
 /// 螺栓规格表（数据行自绘，表头浅底）
+/// 错误/警告文字：深色下用亮红，浅色下用深红，两边都压得住
+fn warn_color() -> Color32 {
+    if dark() {
+        Color32::from_rgb(0xF2, 0x87, 0x87)
+    } else {
+        Color32::from_rgb(0xC0, 0x39, 0x2B)
+    }
+}
+
+/// 螺栓力表格的列标题
+fn bolt_head(ui: &mut egui::Ui, text: &str, width: f32) {
+    ui.allocate_ui_with_layout(
+        vec2(width, 16.0),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.label(RichText::new(text).size(11.5).color(pal().muted));
+        },
+    );
+}
+
+/// 螺栓力表格的可编辑单元：和主输入框同一套边框/底色，聚焦时描边变蓝
+fn bolt_cell(
+    ui: &mut egui::Ui,
+    value: &mut String,
+    width: f32,
+    salt: &'static str,
+    row: usize,
+) -> Response {
+    let id = ui.make_persistent_id(("bolt_cell", salt, row));
+    let focused = ui.memory(|m| m.has_focus(id));
+    let stroke = if focused {
+        Stroke::new(1.5_f32, pal().accent)
+    } else {
+        Stroke::new(1.0_f32, pal().field_border)
+    };
+    let w = width.max(56.0);
+    // 先占住格子并把边框画在下面，再把输入框放进这块矩形里：
+    // 用 put 定位，TextEdit 的点击区域才和看得见的框完全重合
+    let (rect, _) = ui.allocate_exact_size(vec2(w, 30.0), Sense::hover());
+    ui.painter()
+        .rect(rect, Rounding::same(6.0), field_fill(), stroke);
+    ui.put(
+        rect.shrink2(vec2(6.0, 3.0)),
+        egui::TextEdit::singleline(value)
+            .id(id)
+            .frame(false)
+            .font(TextStyle::Monospace)
+            .desired_width(f32::INFINITY)
+            .margin(Margin::ZERO)
+            .vertical_align(Align::Center),
+    )
+}
+
+/// 「填充示例」用的数据：和用户 Excel 复制出来的形态一致（制表符分隔、带表头）
+fn bolt_sample() -> &'static str {
+    "No.\tRi(kN)\tFxi(kN)\tFyi(kN)\n\
+     1\t18.2\t-29.0\t-38.5\n\
+     2\t22.5\t-29.0\t-38.5\n\
+     3\t51.8\t-29.0\t-38.5\n\
+     4\t56.2\t-29.0\t-38.5\n\
+     5\t50.7\t-29.0\t-38.5\n\
+     6\t55.0\t-29.0\t-38.5\n\
+     7\t38.0\t-29.0\t-38.5\n\
+     8\t42.3\t-29.0\t-38.5\n\
+     9\t36.8\t-29.0\t-38.5\n\
+     10\t41.2\t-29.0\t-38.5\n\
+     11\t22.9\t-29.0\t-38.5\n\
+     12\t27.3\t-29.0\t-38.5\n\
+     13\t19.8\t-29.0\t-38.5\n\
+     14\t24.2\t-29.0\t-38.5\n\
+     15\t-2.9\t-29.0\t-38.5\n\
+     16\t16.8\t-29.0\t-38.5\n"
+}
+
 fn bolt_table(ui: &mut egui::Ui, start: usize, end: usize) {
     let rows = &BOLTS[start..end];
     let w = ui.available_width();
@@ -2948,6 +3358,135 @@ const CTX_COPY: u32 = 2;
 const CTX_PASTE: u32 = 3;
 const CTX_SELECT_ALL: u32 = 4;
 const CTX_CLEAR: u32 = 5;
+
+#[cfg(windows)]
+mod file_dialog {
+    //! 导出 csv 时弹系统「另存为」对话框（comdlg32!GetSaveFileNameW），
+    //! 不引入第三方对话框库，Win7 起都支持。
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStringExt;
+    use std::path::PathBuf;
+
+    const OFN_OVERWRITEPROMPT: u32 = 0x0000_0002;
+    const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
+    const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
+    const OFN_EXPLORER: u32 = 0x0008_0000;
+
+    /// 与 Windows SDK 的 OPENFILENAMEW 逐字段对应（Vista 起含末尾三个字段）
+    #[repr(C)]
+    struct OpenFileNameW {
+        l_struct_size: u32,
+        hwnd_owner: isize,
+        h_instance: isize,
+        lpstr_filter: *const u16,
+        lpstr_custom_filter: *mut u16,
+        n_max_cust_filter: u32,
+        n_filter_index: u32,
+        lpstr_file: *mut u16,
+        n_max_file: u32,
+        lpstr_file_title: *mut u16,
+        n_max_file_title: u32,
+        lpstr_initial_dir: *const u16,
+        lpstr_title: *const u16,
+        flags: u32,
+        n_file_offset: u16,
+        n_file_extension: u16,
+        lpstr_def_ext: *const u16,
+        l_cust_data: isize,
+        lpfn_hook: *mut c_void,
+        lp_template_name: *const u16,
+        pv_reserved: *mut c_void,
+        dw_reserved: u32,
+        flags_ex: u32,
+    }
+
+    // 结构体大小必须和系统一致，否则 GetSaveFileNameW 直接返回 CDERR_STRUCTSIZE
+    #[cfg(target_pointer_width = "64")]
+    const _: () = assert!(std::mem::size_of::<OpenFileNameW>() == 152);
+
+    #[link(name = "comdlg32")]
+    extern "system" {
+        fn GetSaveFileNameW(ofn: *mut OpenFileNameW) -> i32;
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetActiveWindow() -> isize;
+    }
+
+    /// 弹出另存为对话框；用户取消返回 None。成功时返回完整路径（扩展名已按 csv 补齐）
+    pub fn save_csv(default_name: &str) -> Option<PathBuf> {
+        let mut file_buf = vec![0u16; 1024];
+        for (i, ch) in default_name
+            .encode_utf16()
+            .take(file_buf.len().saturating_sub(1))
+            .enumerate()
+        {
+            file_buf[i] = ch;
+        }
+
+        // 过滤器用 \0 分隔、双 \0 结尾
+        let mut filter: Vec<u16> = "CSV 文件 (*.csv)\0*.csv\0所有文件 (*.*)\0*.*\0"
+            .encode_utf16()
+            .collect();
+        filter.push(0);
+        let title: Vec<u16> = "导出螺栓力 CSV"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let def_ext: Vec<u16> = "csv".encode_utf16().chain(std::iter::once(0)).collect();
+
+        let mut ofn = OpenFileNameW {
+            l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
+            hwnd_owner: unsafe { GetActiveWindow() },
+            h_instance: 0,
+            lpstr_filter: filter.as_ptr(),
+            lpstr_custom_filter: std::ptr::null_mut(),
+            n_max_cust_filter: 0,
+            n_filter_index: 1,
+            lpstr_file: file_buf.as_mut_ptr(),
+            n_max_file: file_buf.len() as u32,
+            lpstr_file_title: std::ptr::null_mut(),
+            n_max_file_title: 0,
+            lpstr_initial_dir: std::ptr::null(),
+            lpstr_title: title.as_ptr(),
+            flags: OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_EXPLORER | OFN_NOCHANGEDIR,
+            n_file_offset: 0,
+            n_file_extension: 0,
+            lpstr_def_ext: def_ext.as_ptr(),
+            l_cust_data: 0,
+            lpfn_hook: std::ptr::null_mut(),
+            lp_template_name: std::ptr::null(),
+            pv_reserved: std::ptr::null_mut(),
+            dw_reserved: 0,
+            flags_ex: 0,
+        };
+
+        let ok = unsafe { GetSaveFileNameW(&mut ofn) };
+        if ok == 0 {
+            return None;
+        }
+        let len = file_buf
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(file_buf.len());
+        if len == 0 {
+            return None;
+        }
+        let os = std::ffi::OsString::from_wide(&file_buf[..len]);
+        Some(PathBuf::from(os))
+    }
+}
+
+/// 非 Windows（开发机调试用）：直接写到当前目录，不弹对话框
+#[cfg(not(windows))]
+mod file_dialog {
+    use std::path::PathBuf;
+
+    pub fn save_csv(default_name: &str) -> Option<PathBuf> {
+        Some(std::env::current_dir().unwrap_or_default().join(default_name))
+    }
+}
 
 #[cfg(windows)]
 mod sys_menu {
@@ -3649,6 +4188,22 @@ fn draw_icon(p: &egui::Painter, rect: Rect, kind: Icon, color: Color32) {
             }
             for pt in pts {
                 p.circle_filled(pt, s * 0.07, color);
+            }
+        }
+        Icon::BoltForce => {
+            // 一个节点圆点 + 斜向下的力箭头，右侧再加两条「表格」短线
+            let node = pos2(rect.left() + s * 0.22, rect.top() + s * 0.26);
+            let tip = pos2(rect.left() + s * 0.56, rect.bottom() - s * 0.24);
+            p.line_segment([node, tip], Stroke::new(sw * 1.1, color));
+            arrow_head(p, node, tip, s * 0.2, color);
+            p.circle_filled(node, s * 0.075, color);
+            let bx = rect.left() + s * 0.66;
+            for (i, w) in [s * 0.26, s * 0.26, s * 0.18].iter().enumerate() {
+                let y = rect.top() + s * 0.26 + i as f32 * s * 0.22;
+                p.line_segment(
+                    [pos2(bx, y), pos2(bx + w, y)],
+                    Stroke::new(sw * 1.0, color),
+                );
             }
         }
     }
