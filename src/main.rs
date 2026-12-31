@@ -1520,25 +1520,30 @@ impl App {
         {
             let st = &mut self.bolts;
 
-            // 顶部提示：PATRAN 里没定义过这些节点，导入会直接失败
+            // 顶部提示：节点号没定义过会导入失败；PATRAN 的 ROW 不够会截断
             egui::Frame::none()
                 .fill(pal().accent_light)
                 .rounding(Rounding::same(9.0))
                 .inner_margin(Margin::symmetric(14.0, 9.0))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        let (dot, _) = ui.allocate_exact_size(vec2(10.0, 14.0), Sense::hover());
-                        ui.painter().circle_filled(
-                            pos2(dot.left() + 4.0, dot.center().y),
-                            3.5,
-                            pal().accent,
-                        );
-                        ui.label(
-                            RichText::new("请先在 PATRAN 中定义好螺栓的节点编号，以防导入失败")
-                                .size(12.5)
-                                .color(pal().accent),
-                        );
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        for line in [
+                            "请先在 PATRAN 中定义好螺栓的节点编号，以防导入失败",
+                            "请提前插入足够数量的 ROW，否则螺栓数量超过 30 时数据会导入不全",
+                        ] {
+                            ui.horizontal(|ui| {
+                                let (dot, _) =
+                                    ui.allocate_exact_size(vec2(10.0, 14.0), Sense::hover());
+                                ui.painter().circle_filled(
+                                    pos2(dot.left() + 4.0, dot.center().y),
+                                    3.5,
+                                    pal().accent,
+                                );
+                                ui.label(RichText::new(line).size(12.5).color(pal().accent));
+                            });
+                        }
                     });
                 });
             ui.add_space(10.0);
@@ -1684,7 +1689,7 @@ impl App {
                             );
                         } else {
                             // 结果表按整页剩余高度定长（窗口够高就多露几行），框内滚动
-                            let table_h = (page_h - 430.0).clamp(200.0, 460.0);
+                            let table_h = (page_h - 448.0).clamp(200.0, 442.0);
                             egui::ScrollArea::vertical()
                                 .id_salt("bolt_rows")
                                 .max_height(table_h)
@@ -1722,14 +1727,14 @@ impl App {
             ));
         }
         if do_clear {
+            // 起始节点编号是这条船固定的，清空数据时保留，换数据不必重填
             let st = &mut self.bolts;
             st.raw.clear();
-            st.start.clear();
             st.rows.clear();
             st.note.clear();
             st.error.clear();
             st.last_saved.clear();
-            status = Some(("已清空".to_string(), Tone::Neutral));
+            status = Some(("已清空，起始节点编号保留".to_string(), Tone::Neutral));
         }
         if do_convert {
             let st = &mut self.bolts;
