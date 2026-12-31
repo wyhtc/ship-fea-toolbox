@@ -234,11 +234,18 @@ fn parse_theme(v: &str) -> Option<ThemeMode> {
 /// exe 目录和用户配置目录都可能存在 ini（用户换目录放新版 exe 时旧文件会留在原处），
 /// 所以不按顺序取第一个命中，而是取修改时间最新的那个，避免被旧文件压住；
 /// theme 与 mode 各自独立取最新，旧版 ini 只有 theme= 一行也能正常读。
-fn load_saved_settings() -> (Option<ThemeMode>, Option<u32>, Option<bool>, Option<u32>) {
+fn load_saved_settings() -> (
+    Option<ThemeMode>,
+    Option<u32>,
+    Option<bool>,
+    Option<u32>,
+    Option<bool>,
+) {
     let mut best_theme: Option<(std::time::SystemTime, ThemeMode, std::path::PathBuf)> = None;
     let mut best_mode: Option<(std::time::SystemTime, u32, std::path::PathBuf)> = None;
     let mut best_top: Option<(std::time::SystemTime, bool, std::path::PathBuf)> = None;
     let mut best_scale: Option<(std::time::SystemTime, u32, std::path::PathBuf)> = None;
+    let mut best_follow: Option<(std::time::SystemTime, bool, std::path::PathBuf)> = None;
     for p in settings_paths() {
         let Ok(text) = std::fs::read_to_string(&p) else {
             continue;
@@ -277,6 +284,15 @@ fn load_saved_settings() -> (Option<ThemeMode>, Option<u32>, Option<bool>, Optio
                         best_top = Some((mtime, on, p.clone()));
                     }
                 }
+            } else if let Some(v) = line.strip_prefix("dpi_follow=") {
+                let t = v.trim();
+                let on = t == "1" || t.eq_ignore_ascii_case("true");
+                let off = t == "0" || t.eq_ignore_ascii_case("false");
+                if on || off {
+                    if best_follow.as_ref().map_or(true, |(t, _, _)| mtime > *t) {
+                        best_follow = Some((mtime, on, p.clone()));
+                    }
+                }
             }
         }
     }
@@ -296,7 +312,15 @@ fn load_saved_settings() -> (Option<ThemeMode>, Option<u32>, Option<bool>, Optio
         diag(&format!("settings: 记住的界面缩放 {v}% <- {}", p.display()));
         v
     });
-    (theme, mode, top, scale)
+    let follow = best_follow.map(|(_, v, p)| {
+        diag(&format!(
+            "settings: 记住的 DPI 跟随 {} <- {}",
+            if v { "开" } else { "关" },
+            p.display()
+        ));
+        v
+    });
+    (theme, mode, top, scale, follow)
 }
 
 /// 背景模式只接受 1..=MODE_COUNT，越界当没写过
@@ -318,12 +342,14 @@ fn save_settings() {
     let mode = mica_backdrop::current_mode();
     let top = if topmost() { 1 } else { 0 };
     let scale = ui_scale_pct();
+    let follow = if dpi_follow() { 1 } else { 0 };
     let text = format!(
-        "theme={}\nmode={}\ntop={}\nscale={}\n",
+        "theme={}\nmode={}\ntop={}\nscale={}\ndpi_follow={}\n",
         theme_key(theme),
         mode,
         top,
-        scale
+        scale,
+        follow
     );
     let mut written = false;
     for p in settings_paths() {
@@ -332,11 +358,12 @@ fn save_settings() {
         }
         if std::fs::write(&p, &text).is_ok() {
             diag(&format!(
-                "settings: 已记住 theme={} mode={} top={} scale={} -> {}",
+                "settings: 已记住 theme={} mode={} top={} scale={} dpi_follow={} -> {}",
                 theme_key(theme),
                 mode,
                 top,
                 scale,
+                follow,
                 p.display()
             ));
             written = true;
@@ -605,6 +632,15 @@ fn ui_scale_pct() -> u32 {
         .clamp(SCALE_MIN_PCT, SCALE_MAX_PCT)
 }
 
+/// 运行中跟随 DPI：把窗口拖到另一块 DPI 不同的屏、或改系统缩放时，自动按新屏幕重算窗口与缩放。
+/// 默认关（启动算一次就够，窗口大小交给用户）；开了之后换屏会被程序重设一次尺寸。
+static DPI_FOLLOW: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+fn dpi_follow() -> bool {
+    DPI_FOLLOW.load(Ordering::Relaxed)
+}
+
 /// 按 1.15 倍排好的初始窗口尺寸（逻辑点）。1270×1050 刚好容纳球扁钢页三张卡片，
 /// 但 1080P 屏可用高度只有约 1008 逻辑点，装不下——所以首帧会按显示器可用区域自动收窄
 const WINDOW_SIZE: [f32; 2] = [1270.0, 1050.0];
@@ -613,8 +649,8 @@ const WINDOW_SIZE: [f32; 2] = [1270.0, 1050.0];
 const MIN_WINDOW_SIZE: [f32; 2] = [1000.0, 600.0];
 /// 内容区最小宽度（逻辑点）：低于这个宽度就出横向滚动条，卡片不再叠在一起
 const PAGE_MIN_WIDTH: f32 = 700.0;
-/// 侧栏底部固定区（界面缩放 + 主题开关 + 几行小字）占的高度，导航列表要给它让出来
-const SIDEBAR_BOTTOM_H: f32 = 244.0;
+/// 侧栏底部固定区（界面缩放 + DPI 跟随开关 + 主题开关 + 几行小字）占的高度，导航列表要给它让出来
+const SIDEBAR_BOTTOM_H: f32 = 268.0;
 
 /// 界面默认字体：思源黑体（Source Han Sans CN Medium 2.005）的子集，
 /// 只含界面用字（约 152 KB）。按 SIL OFL 1.1 修改：已重命名（不再带保留名 Source），
@@ -841,6 +877,8 @@ struct App {
     dialog: Option<(String, String)>,
     /// 首帧按显示器可用区域收一次窗口尺寸
     fitted: bool,
+    /// 上次定窗口时的系统缩放（native_pixels_per_point）：换屏 / 改缩放时用它判断 DPI 变了
+    native_ppp: f32,
     /// 侧栏右边界（逻辑点），分界线按设备像素对齐后画在这里
     sidebar_right: f32,
     /// 状态栏顶边（逻辑点）
@@ -869,9 +907,12 @@ impl App {
             diag(&format!("gl: 窗口帧缓冲 ALPHA_BITS={bits}（云母需要 > 0）"));
         }
         // 先恢复上次记住的背景模式（必须在首次 try_apply 之前，否则会被初始化成 1）
-        let (saved_theme, saved_mode, saved_top, saved_scale) = load_saved_settings();
+        let (saved_theme, saved_mode, saved_top, saved_scale, saved_follow) = load_saved_settings();
         if let Some(pct) = saved_scale {
             UI_SCALE_PCT.store(pct, Ordering::Relaxed);
+        }
+        if let Some(f) = saved_follow {
+            DPI_FOLLOW.store(f, Ordering::Relaxed);
         }
         mica_backdrop::restore_mode(saved_mode);
         if let Some(t) = saved_top {
@@ -898,6 +939,7 @@ impl App {
             tone: Tone::Ok,
             dialog: None,
             fitted: false,
+            native_ppp: 0.0,
             sidebar_right: 0.0,
             status_top: 0.0,
             switch_hint: String::new(),
@@ -1129,7 +1171,46 @@ impl App {
                             self.apply_scale(ctx);
                         }
                     });
-                    ui.add_space(12.0);
+                    ui.add_space(10.0);
+                    // 运行中 DPI 跟随（默认关）：换屏 / 改系统缩放时是否自动重算窗口尺寸与界面缩放
+                    ui.horizontal(|ui| {
+                        ui.add_space(16.0);
+                        let follow = dpi_follow();
+                        ui.label(
+                            RichText::new("DPI 变化自动适配")
+                                .size(10.5)
+                                .color(if follow { pal().accent } else { pal().faint }),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.add_space(16.0);
+                            let resp = small_toggle(ui, follow).on_hover_text(
+                                "打开后，把窗口拖到另一块 DPI 不同的屏、或改 Windows 缩放比例，会按新屏幕重算窗口尺寸与界面缩放（窗口大小会被重设一次）；默认关，窗口大小完全交给用户",
+                            );
+                            if resp.clicked() {
+                                let on = !follow;
+                                DPI_FOLLOW.store(on, Ordering::Relaxed);
+                                save_settings();
+                                diag(&format!("dpi: 跟随 {}", if on { "开" } else { "关" }));
+                                if on {
+                                    // 打开即按当前屏幕算一次，不用再动一次缩放才生效
+                                    let base = zoom_factor();
+                                    fit_window_to_monitor(ctx, true, base);
+                                }
+                                self.switch_hint =
+                                    format!("DPI 跟随：{}", if on { "开" } else { "关" });
+                                self.switch_hint_at = ctx.input(|i| i.time);
+                                self.set_status(
+                                    format!(
+                                        "DPI 变化自动适配：{}",
+                                        if on { "开" } else { "关" }
+                                    ),
+                                    Tone::Ok,
+                                );
+                                ctx.request_repaint();
+                            }
+                        });
+                    });
+                    ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         ui.add_space(16.0);
                         if let Some(m) = theme_switch(ui, theme_mode()) {
@@ -2489,7 +2570,29 @@ impl eframe::App for App {
             // 字体度量与行高是错的，表现为文字被裁、上下不居中。拿到 ppp 后重设一次缩放并重排。
             let base = zoom_factor();
             fit_window_to_monitor(ctx, false, base);
+            self.native_ppp = ctx
+                .input(|i| i.viewport().native_pixels_per_point)
+                .unwrap_or(0.0);
             ctx.request_repaint();
+        } else {
+            // 运行中 DPI 变化（把窗口拖到另一块屏、或改 Windows 缩放比例）：开关打开时按新屏幕重算一次。
+            // 只看 native_pixels_per_point：界面缩放滑块改的是 zoom，不会误触发这个分支。
+            let native_now = ctx
+                .input(|i| i.viewport().native_pixels_per_point)
+                .unwrap_or(self.native_ppp);
+            if self.native_ppp > 0.0 && (native_now - self.native_ppp).abs() > 0.02 {
+                self.native_ppp = native_now;
+                if dpi_follow() {
+                    let base = zoom_factor();
+                    fit_window_to_monitor(ctx, true, base);
+                    diag(&format!("dpi: 运行中 DPI 变化 -> native={native_now:.2}，已重设窗口"));
+                    self.set_status(
+                        format!("DPI 变化：已按 {native_now:.2}x 屏幕重设窗口"),
+                        Tone::Ok,
+                    );
+                    ctx.request_repaint();
+                }
+            }
         }
         let mut jump: Option<usize> = None;
         // 界面缩放的快捷键：Ctrl+加号放大 / Ctrl+减号缩小 / Ctrl+0 回到 100%
@@ -3209,6 +3312,25 @@ fn theme_switch(ui: &mut egui::Ui, cur: ThemeMode) -> Option<ThemeMode> {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     picked
+}
+
+/// 侧栏用的小开关：30×16，开=主题蓝轨道 + 右侧白点
+fn small_toggle(ui: &mut egui::Ui, on: bool) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(30.0, 16.0), Sense::click());
+    let p = ui.painter();
+    let track = if on { pal().accent } else { pal().border };
+    p.rect_filled(rect, Rounding::same(8.0), track);
+    let r = 6.0;
+    let cx = if on {
+        rect.right() - r - 2.0
+    } else {
+        rect.left() + r + 2.0
+    };
+    p.circle_filled(pos2(cx, rect.center().y), r, Color32::WHITE);
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
 }
 
 fn chip(ui: &mut egui::Ui, text: &str) -> bool {
