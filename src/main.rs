@@ -564,6 +564,32 @@ const APP_ICON_SIZE: u32 = 256;
 /// 界面整体缩放：14 pt 正文 × 1.15 ≈ 16 pt 观感，可用 SHIPFEA_ZOOM 覆盖
 const ZOOM_DEFAULT: f32 = 1.15;
 
+/// 页面内容在 1.0 倍基准下大约需要的高度（逻辑点）。
+/// 窗口比这个矮就必然出滚动条（球扁钢页最吃高度），4K 高缩放时靠它反算合适的 zoom。
+const CONTENT_H: f32 = 1000.0;
+
+/// 4K 上把系统缩放拉到 200%/300% 时，逻辑高度只剩 1080/720 点，1.15 倍排版塞不下，页面会出滚动条、
+/// 底部按钮被裁。这里按屏幕物理高度反算 zoom 上限：宁可整体略缩，也不裁内容。
+/// 100%~140% 缩放的普通屏维持既有观感不动。
+fn zoom_for_screen(monitor_h_logical: f32, native_ppp: f32, base: f32) -> f32 {
+    if monitor_h_logical <= 0.0 || native_ppp <= 0.0 || base <= 0.0 {
+        return base.max(0.1);
+    }
+    if native_ppp <= 1.4 {
+        return base;
+    }
+    // monitor_size 是「除以系统缩放后的逻辑高度」，乘回去才是物理像素
+    let phys_h = monitor_h_logical * native_ppp;
+    // 任务栏 + 标题栏折成物理像素的余量
+    let avail = (phys_h * 0.94 - 32.0).max(320.0);
+    let cap = avail / (native_ppp * CONTENT_H);
+    if cap >= base {
+        base
+    } else {
+        cap.max(base * 0.82)
+    }
+}
+
 /// 界面文字缩放（用户可调）：80% ~ 160%，步进 10%，默认 100% 就是 v1.0.42 的观感
 const SCALE_MIN_PCT: u32 = 80;
 const SCALE_MAX_PCT: u32 = 160;
@@ -2461,10 +2487,9 @@ impl eframe::App for App {
             self.fitted = true;
             // 首帧的 pixels_per_point 往往还没拿到显示器真实 DPI（Windows 150%/200% 时尤其明显），
             // 字体度量与行高是错的，表现为文字被裁、上下不居中。拿到 ppp 后重设一次缩放并重排。
-            ctx.set_zoom_factor(zoom_factor());
-            install_style(ctx);
+            let base = zoom_factor();
+            fit_window_to_monitor(ctx, false, base);
             ctx.request_repaint();
-            fit_window_to_monitor(ctx, false);
         }
         let mut jump: Option<usize> = None;
         // 界面缩放的快捷键：Ctrl+加号放大 / Ctrl+减号缩小 / Ctrl+0 回到 100%
@@ -2669,27 +2694,52 @@ fn zoom_factor() -> f32 {
 /// monitor_size 是物理像素，InnerSize 要的是逻辑点（含 zoom）：直接拿物理值去比，
 /// 150%/200% 缩放下会算出一个比屏幕还大的"可用区域"，窗口底边跑到屏幕外。
 /// 最小尺寸同时按可用区域收一下，否则界面放大后（逻辑点意义上的屏幕变小）最小尺寸会把窗口顶出屏幕。
-fn fit_window_to_monitor(ctx: &egui::Context, force: bool) {
+fn fit_window_to_monitor(ctx: &egui::Context, force: bool, base_zoom: f32) {
     let Some(ms) = ctx.input(|i| i.viewport().monitor_size) else {
         return;
     };
-    let ppp = ctx.pixels_per_point().max(0.5);
-    let ms_pt = vec2(ms.x / ppp, ms.y / ppp);
-    let avail = vec2(ms_pt.x - 40.0, ms_pt.y - 72.0);
+    let native = ctx
+        .input(|i| i.viewport().native_pixels_per_point)
+        .unwrap_or_else(|| ctx.pixels_per_point() / base_zoom.max(0.1))
+        .max(0.5);
+    // 高缩放大屏上先把 zoom 压到放得下，再按新 zoom 折出逻辑尺寸
+    let z = zoom_for_screen(ms.y, native, base_zoom);
+    ctx.set_zoom_factor(z);
+    install_style(ctx);
+    let ppp = (native * z).max(0.5);
+    // monitor_size 已按系统缩放折算过（Windows 4K 200% 下报的是 1920×1080 这种逻辑值），
+    // 这里只能再除 zoom；早先又除了 native，窗口被压小 native 倍，4K 上只剩半屏高
+    let ms_pt = vec2(ms.x / z.max(0.1), ms.y / z.max(0.1));
+    // 余量按物理像素扣（任务栏 ~48、窗口边框留 16），再折成逻辑点：
+    // 高 DPI 下固定扣逻辑点会把可用区域吃得过多，窗口被压得莫名小
+    let avail = vec2(
+        (ms_pt.x - 16.0 / ppp).max(320.0),
+        (ms_pt.y - 48.0 / ppp).max(240.0),
+    );
     let min_now = vec2(
         MIN_WINDOW_SIZE[0].min(avail.x).max(320.0),
         MIN_WINDOW_SIZE[1].min(avail.y).max(240.0),
     );
     ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(min_now));
-    let want = vec2(WINDOW_SIZE[0], WINDOW_SIZE[1]);
-    let avail_clamped = vec2(avail.x.max(min_now.x), avail.y.max(min_now.y));
-    if force || want.x > avail_clamped.x || want.y > avail_clamped.y {
-        let fit = vec2(want.x.min(avail_clamped.x), want.y.min(avail_clamped.y));
-        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(fit));
-        diag(&format!(
-            "window: 显示器 {ms:?}（ppp={ppp:.2} → {ms_pt:?} 逻辑），可用 {avail:?}，窗口设为 {fit:?}，最小 {min_now:?}"
-        ));
-    }
+    // 高度：屏幕够高时给到可用区域的 86%（4K 上 1050 只占半屏，窗口显小），
+    // 屏幕矮时按可用高度收窄。2K / 1080P 上 86% 基本还是 1050，观感与之前一致。
+    let want_y = avail
+        .y
+        .min((avail.y * 0.86).max(WINDOW_SIZE[1]))
+        .max(min_now.y);
+    // 宽度跟着高度走一点，保持设计稿约 1.2 的宽高比，4K 上不会变成竖条形
+    let want = vec2(
+        avail.x
+            .min((want_y * 1.15).max(WINDOW_SIZE[0]))
+            .min(1700.0)
+            .max(min_now.x),
+        want_y,
+    );
+    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(want));
+    diag(&format!(
+        "window: 显示器 {ms:?}（native={native:.2}，zoom={z:.2} → {ms_pt:?} 逻辑），可用 {avail:?}，窗口设为 {want:?}，最小 {min_now:?}{}",
+        if force { "（强制重设）" } else { "" }
+    ));
 }
 
 fn install_fonts(ctx: &egui::Context) {
@@ -5320,5 +5370,41 @@ fn main() {
                 ),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+
+    /// 4K + 200%：显示器报 1080 逻辑高（=物理 2160），1.15 排 1000 点内容刚好差一点，压到 ~1.0
+    #[test]
+    fn zoom_fits_when_4k_at_200_percent() {
+        let z = zoom_for_screen(1080.0, 2.0, 1.15);
+        assert!(z < 1.15 && z > 0.99, "实际 {z}");
+        assert!(1000.0 * z <= 1080.0 * 0.94, "压完仍放不下：{z}");
+    }
+
+    /// 1080P / 2K / 4K 150%：装得下就保持 1.15，不无谓缩小
+    #[test]
+    fn zoom_kept_when_screen_is_tall_enough() {
+        assert_eq!(zoom_for_screen(1080.0, 1.0, 1.15), 1.15);
+        assert_eq!(zoom_for_screen(1440.0, 1.0, 1.15), 1.15);
+        assert_eq!(zoom_for_screen(1440.0, 1.5, 1.15), 1.15);
+        assert_eq!(zoom_for_screen(864.0, 1.25, 1.15), 1.15);
+    }
+
+    /// 4K + 300%：物理上怎么压都不够，只压到下限，剩下靠滚动条，不把字缩成蚂蚁
+    #[test]
+    fn zoom_has_floor_when_hopeless() {
+        let z = zoom_for_screen(720.0, 3.0, 1.15);
+        assert!((z - 1.15 * 0.82).abs() < 1e-3, "实际 {z}");
+    }
+
+    /// 拿不到显示器尺寸时别把界面搞成 0
+    #[test]
+    fn zoom_survives_missing_monitor() {
+        assert_eq!(zoom_for_screen(0.0, 2.0, 1.15), 1.15);
+        assert_eq!(zoom_for_screen(1080.0, 0.0, 1.15), 1.15);
     }
 }
