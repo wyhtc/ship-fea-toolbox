@@ -22,8 +22,12 @@
 - **材质交系统**：窗口背景用 `MicaBackdrop`（DWM 系统背景），`gpui` 的 Windows 后端原生支持；
   不再做 egui 那套透明度换挡 / 自绘云母。
 - 主题只保留三档：浅色 / 深色 / 跟随系统（跟随用窗口外观事件实时重绘）。
-- 暂未做：分力示意图、Ctrl+Enter / Ctrl+D 快捷键、界面缩放滑块（跟随系统 DPI）。
-- 首次运行不写 ini（主题、置顶状态目前不持久化）。
+- 分力示意图用 GPUI canvas 自绘：十字轴、Fx / Fy 分量实线带箭头、合力矢量、投影虚线、角度弧。
+- 快捷键：`Ctrl+Enter` 当前页执行转换（线型 / 螺栓力），`Ctrl+D` 复制结果（线型）/ 导出 CSV（螺栓力）。
+- 主题与置顶状态写 `ship_fea_toolbox.ini`（exe 同级，只读目录回退到 `%APPDATA%\ShipFEAToolbox\settings.ini`），
+  取修改时间最新的那份，只更新 `theme=` / `top=` 两行，旧版的 `mode=` / `scale=` 保留。
+- 置顶按钮在页头版本徽标左侧，走 `EnumWindows` 找本进程可见窗口 + `SetWindowPos(HWND_TOPMOST)`。
+- 暂未做：界面缩放滑块（跟随系统 DPI）。
 
 ## 平台
 

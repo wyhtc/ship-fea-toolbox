@@ -372,6 +372,9 @@ struct Toolbox {
     bolt_note: String,
     bolt_error: String,
 
+    pinned: bool,
+    focus_handle: FocusHandle,
+
     _subs: Vec<Subscription>,
 }
 
@@ -427,9 +430,22 @@ impl Toolbox {
         );
         let _ = dark;
 
+        let saved_theme = settings::read("theme")
+            .and_then(|v| match v.to_ascii_lowercase().as_str() {
+                "light" => Some(0u8),
+                "dark" => Some(1),
+                "system" => Some(2),
+                _ => None,
+            })
+            .unwrap_or(2);
+        let saved_top = settings::read("top")
+            .map(|v| v.trim() == "1")
+            .unwrap_or(false);
+        let focus_handle = cx.focus_handle();
+
         let mut app = Self {
             page: 0,
-            theme: 2,
+            theme: saved_theme,
             status: "就绪".to_string(),
             status_ok: true,
             theme_synced: None,
@@ -449,8 +465,14 @@ impl Toolbox {
             bolt_rows: Vec::new(),
             bolt_note: String::new(),
             bolt_error: String::new(),
+            pinned: saved_top,
+            focus_handle,
             _subs: subs,
         };
+        if saved_top {
+            set_always_on_top(true);
+        }
+        let _ = window;
         app.status = "就绪".to_string();
         cx.observe_window_appearance(window, |this, _window, cx| {
             if this.theme == 2 {
@@ -585,6 +607,7 @@ impl Toolbox {
                 .child(chip("theme-0".into(), "浅色", self.theme == 0, p).on_click(cx.listener(
                     |this, _, _, cx| {
                         this.theme = 0;
+                        settings::save(theme_key(0), this.pinned);
                         this.set_status("主题：浅色", true);
                         cx.notify();
                     },
@@ -592,6 +615,7 @@ impl Toolbox {
                 .child(chip("theme-1".into(), "深色", self.theme == 1, p).on_click(cx.listener(
                     |this, _, _, cx| {
                         this.theme = 1;
+                        settings::save(theme_key(1), this.pinned);
                         this.set_status("主题：深色", true);
                         cx.notify();
                     },
@@ -599,6 +623,7 @@ impl Toolbox {
                 .child(chip("theme-2".into(), "跟随系统", self.theme == 2, p).on_click(
                     cx.listener(|this, _, _, cx| {
                         this.theme = 2;
+                        settings::save(theme_key(2), this.pinned);
                         this.set_status("主题：跟随系统", true);
                         cx.notify();
                     }),
@@ -617,7 +642,7 @@ impl Toolbox {
     }
 
     // ---------- 页头 ----------
-    fn page_head(&mut self, p: Pal) -> Div {
+    fn page_head(&mut self, cx: &mut Context<Self>, p: Pal) -> Div {
         div()
             .flex()
             .flex_row()
@@ -646,14 +671,40 @@ impl Toolbox {
             .child(
                 div()
                     .flex()
+                    .flex_row()
                     .items_center()
-                    .h(px(24.))
-                    .px(px(10.))
-                    .rounded_md()
-                    .bg(rgb(p.accent_light))
-                    .text_size(px(11.5))
-                    .text_color(rgb(p.accent))
-                    .child(SharedString::from(format!("GPUI v{APP_VERSION}"))),
+                    .gap(px(8.))
+                    .child(
+                        chip(
+                            "pin".into(),
+                            if self.pinned { "已置顶" } else { "置顶" },
+                            self.pinned,
+                            p,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.pinned = !this.pinned;
+                            set_always_on_top(this.pinned);
+                            settings::save(theme_key(this.theme), this.pinned);
+                            let on = this.pinned;
+                            this.set_status(
+                                if on { "窗口已置顶" } else { "已取消置顶" },
+                                true,
+                            );
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .h(px(24.))
+                            .px(px(10.))
+                            .rounded_md()
+                            .bg(rgb(p.accent_light))
+                            .text_size(px(11.5))
+                            .text_color(rgb(p.accent))
+                            .child(SharedString::from(format!("GPUI v{APP_VERSION}"))),
+                    ),
             )
     }
 
@@ -779,65 +830,19 @@ impl Toolbox {
         let buttons = div()
             .flex()
             .flex_row()
+            .items_center()
             .gap(px(8.))
             .child(primary_btn("line-convert", "开始转换", p).on_click(cx.listener(
-                |this, _, window, cx| {
-                    let m = this.line_mode;
-                    let raw = Toolbox::text_value(cx, &this.line_raw);
-                    let f0 = Toolbox::value(cx, &this.line_f[0]);
-                    let f1 = Toolbox::value(cx, &this.line_f[1]);
-                    let f2 = Toolbox::value(cx, &this.line_f[2]);
-                    let num = |t: &str| logic::parse_f64(t).unwrap_or(0.0);
-                    let done: Result<logic::Converted, logic::ParseError> = match m {
-                        0 => logic::convert_waterline(&raw, num(&f0), num(&f1), f2.trim()),
-                        1 => {
-                            let ix = logic::parse_int(&f0).unwrap_or(0);
-                            logic::convert_cross(&raw, ix, num(&f1), num(&f2))
-                        }
-                        _ => logic::convert_longitudinal(&raw, num(&f0), num(&f2), f1.trim()),
-                    };
-                    match done {
-                        Ok(c) => {
-                            this.line_out = c.lines.join("\n");
-                            this.line_note = if c.skipped > 0 {
-                                format!("已跳过 {} 行非坐标文本", c.skipped)
-                            } else {
-                                String::new()
-                            };
-                            let n = c.lines.len();
-                            this.set_status(format!("转换完成：{n} 个点"), true);
-                        }
-                        Err(_) => {
-                            this.line_out.clear();
-                            this.line_note.clear();
-                            this.set_status("没找到成对的坐标，请检查粘贴内容", false);
-                        }
-                    }
-                    let _ = window;
-                    cx.notify();
-                },
+                |this, _, window, cx| this.do_convert_lines(window, cx),
             )))
             .child(ghost_btn("line-copy", "复制结果", p).on_click(cx.listener(
-                |this, _, _, cx| {
-                    if this.line_out.is_empty() {
-                        this.set_status("还没有可复制的结果", false);
-                    } else {
-                        cx.write_to_clipboard(ClipboardItem::new_string(this.line_out.clone()));
-                        this.set_status("转换结果已复制到剪贴板", true);
-                    }
-                    cx.notify();
-                },
+                |this, _, _, cx| this.do_copy_lines(cx),
             )))
             .child(ghost_btn("line-clear", "一键清空", p).on_click(cx.listener(
-                |this, _, window, cx| {
-                    let raw = this.line_raw.clone();
-                    raw.update(cx, |s, cx| s.set_value("", window, cx));
-                    this.line_out.clear();
-                    this.line_note.clear();
-                    this.set_status("已清空", true);
-                    cx.notify();
-                },
-            )));
+                |this, _, window, cx| this.do_clear_lines(window, cx),
+            )))
+            .child(div().flex_1())
+            .child(hint_line("Ctrl+Enter 转换 · Ctrl+D 复制", p));
 
         div()
             .flex()
@@ -846,6 +851,61 @@ impl Toolbox {
             .child(tabs)
             .child(body)
             .child(buttons)
+    }
+
+    fn do_convert_lines(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let m = self.line_mode;
+        let raw = Toolbox::text_value(cx, &self.line_raw);
+        let f0 = Toolbox::value(cx, &self.line_f[0]);
+        let f1 = Toolbox::value(cx, &self.line_f[1]);
+        let f2 = Toolbox::value(cx, &self.line_f[2]);
+        let num = |t: &str| logic::parse_f64(t).unwrap_or(0.0);
+        let done: Result<logic::Converted, logic::ParseError> = match m {
+            0 => logic::convert_waterline(&raw, num(&f0), num(&f1), f2.trim()),
+            1 => {
+                let ix = logic::parse_int(&f0).unwrap_or(0);
+                logic::convert_cross(&raw, ix, num(&f1), num(&f2))
+            }
+            _ => logic::convert_longitudinal(&raw, num(&f0), num(&f2), f1.trim()),
+        };
+        let _ = window;
+        match done {
+            Ok(c) => {
+                self.line_out = c.lines.join("\n");
+                self.line_note = if c.skipped > 0 {
+                    format!("已跳过 {} 行非坐标文本", c.skipped)
+                } else {
+                    String::new()
+                };
+                let n = c.lines.len();
+                self.set_status(format!("转换完成：{n} 个点"), true);
+            }
+            Err(_) => {
+                self.line_out.clear();
+                self.line_note.clear();
+                self.set_status("没找到成对的坐标，请检查粘贴内容", false);
+            }
+        }
+        cx.notify();
+    }
+
+    fn do_copy_lines(&mut self, cx: &mut Context<Self>) {
+        if self.line_out.is_empty() {
+            self.set_status("还没有可复制的结果", false);
+        } else {
+            cx.write_to_clipboard(ClipboardItem::new_string(self.line_out.clone()));
+            self.set_status("转换结果已复制到剪贴板", true);
+        }
+        cx.notify();
+    }
+
+    fn do_clear_lines(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.line_raw.clone();
+        raw.update(cx, |s, cx| s.set_value("", window, cx));
+        self.line_out.clear();
+        self.line_note.clear();
+        self.set_status("已清空", true);
+        cx.notify();
     }
 
     // ---------- 页 1：球扁钢等效 ----------
@@ -1209,7 +1269,225 @@ impl Toolbox {
             .child(div().h(px(10.)))
             .child(hint_line(&check, p));
 
-        div().flex().flex_col().gap(px(12.)).child(input).child(result)
+        let diagram = self.force_diagram(cx, p);
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(input)
+            .child(result)
+            .child(diagram)
+    }
+
+    /// 分力示意图：十字轴 + Fx / Fy 分量（实线带箭头）+ 合力矢量 + 角度弧
+    fn force_diagram(&self, cx: &gpui::App, p: Pal) -> Div {
+        const W: f32 = 520.0;
+        const H: f32 = 240.0;
+        const PAD_X: f32 = 78.0;
+        const PAD_Y: f32 = 62.0;
+
+        let force = logic::parse_f64(&Toolbox::value(cx, &self.force_f));
+        let angle = logic::parse_f64(&Toolbox::value(cx, &self.force_angle));
+        let show = matches!((force, angle), (Some(v), Some(_)) if v > 0.0);
+        let (fx, fy) = match (force, angle) {
+            (Some(v), Some(a)) if show => logic::force_components(v, a),
+            _ => (0.0, 0.0),
+        };
+
+        // 比例：让「原点 + 矢量」整体落在绘图区内，0°~360° 都不会被裁
+        let inner_w = (W - PAD_X * 2.0) as f64;
+        let inner_h = (H - PAD_Y * 2.0) as f64;
+        let mut scale = 0.0_f64;
+        if show {
+            let mut s = f64::INFINITY;
+            if fx.abs() > 1e-9 {
+                s = s.min(inner_w / fx.abs());
+            }
+            if fy.abs() > 1e-9 {
+                s = s.min(inner_h / fy.abs());
+            }
+            if s.is_finite() {
+                scale = s * 0.94;
+            }
+        }
+
+        // 屏幕 y 向下，Fy 正方向向上
+        let ox = (W / 2.0 - (fx * scale / 2.0) as f32).clamp(PAD_X * 0.5, W - PAD_X * 0.5);
+        let oy = (H / 2.0 + (fy * scale / 2.0) as f32).clamp(PAD_Y * 0.5, H - PAD_Y * 0.5);
+        let tx = ox + (fx * scale) as f32;
+        let ty = oy - (fy * scale) as f32;
+        let ang_deg = angle.unwrap_or(0.0);
+
+        let pal_c = p;
+        let canvas_el = canvas(
+            |_bounds, _window, _cx| (),
+            move |bounds, _, window, _cx| {
+                let base = bounds.origin;
+                let at = move |x: f32, y: f32| base + point(px(x), px(y));
+
+                // 十字轴
+                let mut axis = PathBuilder::stroke(px(1.));
+                axis.move_to(at(10., oy));
+                axis.line_to(at(W - 10., oy));
+                axis.move_to(at(ox, 10.));
+                axis.line_to(at(ox, H - 10.));
+                if let Ok(path) = axis.build() {
+                    window.paint_path(path, rgb(pal_c.faint));
+                }
+
+                if !show || scale <= 0.0 {
+                    return;
+                }
+
+                // 虚线补足到坐标轴的投影
+                let mut dash = PathBuilder::stroke(px(1.));
+                let dash_line = |b: &mut PathBuilder, a: (f32, f32), c: (f32, f32)| {
+                    let dx = c.0 - a.0;
+                    let dy = c.1 - a.1;
+                    let len = (dx * dx + dy * dy).sqrt();
+                    if len < 1.0 {
+                        return;
+                    }
+                    let unit = (dx / len, dy / len);
+                    let mut t = 0.0;
+                    while t < len {
+                        let t2 = (t + 5.0).min(len);
+                        b.move_to(at(a.0 + unit.0 * t, a.1 + unit.1 * t));
+                        b.line_to(at(a.0 + unit.0 * t2, a.1 + unit.1 * t2));
+                        t += 9.0;
+                    }
+                };
+                dash_line(&mut dash, (tx, ty), (tx, oy));
+                dash_line(&mut dash, (tx, ty), (ox, ty));
+                if let Ok(path) = dash.build() {
+                    window.paint_path(path, rgb(pal_c.border));
+                }
+
+                // Fx、Fy 分量（实线 + 箭头）
+                let mut comp = PathBuilder::stroke(px(2.));
+                if (ox - tx).abs() > 2.0 {
+                    comp.move_to(at(ox, oy));
+                    comp.line_to(at(tx, oy));
+                }
+                if (oy - ty).abs() > 2.0 {
+                    comp.move_to(at(ox, oy));
+                    comp.line_to(at(ox, ty));
+                }
+                if let Ok(path) = comp.build() {
+                    window.paint_path(path, rgb(pal_c.accent));
+                }
+
+                // 合力矢量
+                let mut res = PathBuilder::stroke(px(2.4));
+                res.move_to(at(ox, oy));
+                res.line_to(at(tx, ty));
+                if let Ok(path) = res.build() {
+                    window.paint_path(path, rgb(pal_c.teal));
+                }
+
+                // 箭头（填充三角）
+                let mut heads = PathBuilder::fill();
+                let mut head = |b: &mut PathBuilder, from: (f32, f32), to: (f32, f32), size: f32| {
+                    let dx = to.0 - from.0;
+                    let dy = to.1 - from.1;
+                    let len = (dx * dx + dy * dy).sqrt();
+                    if len < 4.0 {
+                        return;
+                    }
+                    let u = (dx / len, dy / len);
+                    let n = (-u.1, u.0);
+                    let bx = to.0 - u.0 * size;
+                    let by = to.1 - u.1 * size;
+                    b.move_to(at(to.0, to.1));
+                    b.line_to(at(bx + n.0 * size * 0.42, by + n.1 * size * 0.42));
+                    b.line_to(at(bx - n.0 * size * 0.42, by - n.1 * size * 0.42));
+                    b.close();
+                };
+                head(&mut heads, (ox, oy), (tx, oy), 8.0);
+                head(&mut heads, (ox, oy), (ox, ty), 8.0);
+                head(&mut heads, (ox, oy), (tx, ty), 9.0);
+                if let Ok(path) = heads.build() {
+                    window.paint_path(path, rgb(pal_c.accent));
+                }
+
+                // 角度弧
+                let radius = 46.0_f32;
+                let steps = 36;
+                let total = ang_deg.to_radians() as f32;
+                let mut arc = PathBuilder::stroke(px(1.4));
+                for i in 0..=steps {
+                    let t = total * (i as f32 / steps as f32);
+                    let x = ox + radius * t.cos();
+                    let y = oy - radius * t.sin();
+                    if i == 0 {
+                        arc.move_to(at(x, y));
+                    } else {
+                        arc.line_to(at(x, y));
+                    }
+                }
+                if let Ok(path) = arc.build() {
+                    window.paint_path(path, rgb(pal_c.muted));
+                }
+            },
+        );
+
+        let label_at = |x: f32, y: f32, text: String, color: u32| {
+            div()
+                .absolute()
+                .left(px(x.clamp(6.0, W - 46.0)))
+                .top(px(y.clamp(0.0, H - 18.0)))
+                .text_size(px(11.5))
+                .text_color(rgb(color))
+                .child(SharedString::from(text))
+        };
+
+        let mut plot = div()
+            .relative()
+            .mx_auto()
+            .w(px(W))
+            .h(px(H))
+            .rounded_md()
+            .bg(rgb(p.field))
+            .border_1()
+            .border_color(rgb(p.border))
+            .overflow_hidden()
+            .child(canvas_el);
+
+        if show && scale > 0.0 {
+            plot = plot
+                .child(label_at(tx + 6.0, ty - 16.0, format!("F = {}", logic::fmt2(force.unwrap_or(0.0))), p.teal))
+                .child(label_at(tx + 6.0, oy + 4.0, format!("Fx = {}", logic::fmt2(fx)), p.accent))
+                .child(label_at(ox + 6.0, ty - 16.0, format!("Fy = {}", logic::fmt2(fy)), p.muted))
+                .child(label_at(
+                    ox + 48.0,
+                    oy - 36.0,
+                    format!("θ = {}°", logic::fmt_num(ang_deg)),
+                    p.muted,
+                ));
+        } else {
+            plot = plot.child(
+                div()
+                    .absolute()
+                    .left(px(0.))
+                    .top(px(H / 2.0 - 10.0))
+                    .w(px(W))
+                    .text_center()
+                    .text_size(px(12.5))
+                    .text_color(rgb(p.faint))
+                    .child("输入合力与角度后显示矢量图"),
+            );
+        }
+
+        card(p)
+            .child(card_title(
+                "分力示意图",
+                Some("实线为 Fx / Fy 分量，斜线为合力，虚线为投影"),
+                None,
+                p,
+            ))
+            .child(div().h(px(10.)))
+            .child(div().flex().flex_row().justify_center().child(plot))
     }
 
     // ---------- 页 4：螺栓有效面积 ----------
@@ -1436,99 +1714,22 @@ impl Toolbox {
         let actions = div()
             .flex()
             .flex_row()
-            .gap(px(8.))
             .items_center()
+            .gap(px(8.))
             .child(primary_btn("bolt-convert", "开始转换", p).on_click(cx.listener(
-                |this, _, window, cx| {
-                    let raw = Toolbox::text_value(cx, &this.bolt_raw);
-                    let start = logic::parse_int(&Toolbox::value(cx, &this.bolt_start)).unwrap_or(0);
-                    match logic::parse_bolt_force(&raw, start) {
-                        Ok(parsed) => {
-                            let n = parsed.rows.len();
-                            let mut rows: Vec<[Entity<InputState>; 4]> = Vec::with_capacity(n);
-                            for r in parsed.rows {
-                                let node = this.mk_input(window, cx, &r.node);
-                                let fx = this.mk_input(window, cx, &r.fx);
-                                let fy = this.mk_input(window, cx, &r.fy);
-                                let rz = this.mk_input(window, cx, &r.rz);
-                                rows.push([node, fx, fy, rz]);
-                            }
-                            this.bolt_rows = rows;
-                            let mut note = format!("共解析 {n} 行");
-                            if parsed.skipped > 0 {
-                                note.push_str(&format!("，跳过 {} 行非数据行", parsed.skipped));
-                            }
-                            if !parsed.missing.is_empty() {
-                                note.push_str(&format!("；未给出的列按 0 补：{}", parsed.missing.join("、")));
-                            }
-                            this.bolt_note = note;
-                            this.bolt_error.clear();
-                            this.set_status(format!("螺栓力已转换：{n} 行"), true);
-                        }
-                        Err(e) => {
-                            this.bolt_rows.clear();
-                            this.bolt_note.clear();
-                            this.bolt_error = e.clone();
-                            this.set_status(e, false);
-                        }
-                    }
-                    cx.notify();
-                },
+                |this, _, window, cx| this.do_convert_bolts(window, cx),
             )))
             .child(ghost_btn("bolt-clear", "一键清空", p).on_click(cx.listener(
-                |this, _, window, cx| {
-                    // 起始节点编号不清：同一条船的螺栓位置固定
-                    this.bolt_rows.clear();
-                    this.bolt_note.clear();
-                    this.bolt_error.clear();
-                    let raw = this.bolt_raw.clone();
-                    raw.update(cx, |s, cx| s.set_value("", window, cx));
-                    this.set_status("已清空（起始节点编号保留）", true);
-                    cx.notify();
-                },
+                |this, _, window, cx| this.do_clear_bolts(window, cx),
             )))
             .child(ghost_btn("bolt-paste", "从剪贴板粘贴", p).on_click(cx.listener(
-                |this, _, window, cx| {
-                    if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
-                        let raw = this.bolt_raw.clone();
-                        raw.update(cx, |s, cx| s.set_value(text, window, cx));
-                        this.set_status("已从剪贴板读入数据", true);
-                    } else {
-                        this.set_status("剪贴板里没有文本", false);
-                    }
-                    cx.notify();
-                },
+                |this, _, window, cx| this.do_paste_bolts(window, cx),
+            )))
+            .child(ghost_btn("bolt-export", "导出螺栓力", p).on_click(cx.listener(
+                |this, _, _, cx| this.do_export_bolts(cx),
             )))
             .child(div().flex_1())
-            .child(if self.bolt_rows.is_empty() {
-                ghost_btn("bolt-export", "导出螺栓力", p).into_any_element()
-            } else {
-                primary_btn("bolt-export", "导出螺栓力", p)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let mut rows: Vec<logic::BoltRow> = Vec::with_capacity(this.bolt_rows.len());
-                        for r in &this.bolt_rows {
-                            rows.push(logic::BoltRow {
-                                node: Toolbox::value(cx, &r[0]),
-                                fx: Toolbox::value(cx, &r[1]),
-                                fy: Toolbox::value(cx, &r[2]),
-                                rz: Toolbox::value(cx, &r[3]),
-                            });
-                        }
-                        let csv = logic::bolts_to_csv(&rows);
-                        match file_dialog::save_csv("bolt_force.csv") {
-                            Some(path) => match std::fs::write(&path, csv) {
-                                Ok(_) => this.set_status(
-                                    format!("已导出：{}", path.display()),
-                                    true,
-                                ),
-                                Err(e) => this.set_status(format!("写入失败：{e}"), false),
-                            },
-                            None => this.set_status("已取消导出", false),
-                        }
-                        let _ = cx;
-                    }))
-                    .into_any_element()
-            });
+            .child(hint_line("Ctrl+Enter 转换 · Ctrl+D 导出", p));
 
         // 结果表
         let mut table = card(p).child(card_title(
@@ -1618,6 +1819,90 @@ impl Toolbox {
             .child(table)
     }
 
+    fn do_convert_bolts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = Toolbox::text_value(cx, &self.bolt_raw);
+        let start = logic::parse_int(&Toolbox::value(cx, &self.bolt_start)).unwrap_or(0);
+        match logic::parse_bolt_force(&raw, start) {
+            Ok(parsed) => {
+                let n = parsed.rows.len();
+                let mut rows: Vec<[Entity<InputState>; 4]> = Vec::with_capacity(n);
+                for r in parsed.rows {
+                    let node = self.mk_input(window, cx, &r.node);
+                    let fx = self.mk_input(window, cx, &r.fx);
+                    let fy = self.mk_input(window, cx, &r.fy);
+                    let rz = self.mk_input(window, cx, &r.rz);
+                    rows.push([node, fx, fy, rz]);
+                }
+                self.bolt_rows = rows;
+                let mut note = format!("共解析 {n} 行");
+                if parsed.skipped > 0 {
+                    note.push_str(&format!("，跳过 {} 行非数据行", parsed.skipped));
+                }
+                if !parsed.missing.is_empty() {
+                    note.push_str(&format!("；未给出的列按 0 补：{}", parsed.missing.join("、")));
+                }
+                self.bolt_note = note;
+                self.bolt_error.clear();
+                self.set_status(format!("螺栓力已转换：{n} 行"), true);
+            }
+            Err(e) => {
+                self.bolt_rows.clear();
+                self.bolt_note.clear();
+                self.bolt_error = e.clone();
+                self.set_status(e, false);
+            }
+        }
+        cx.notify();
+    }
+
+    fn do_clear_bolts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // 起始节点编号不清：同一条船的螺栓位置固定
+        self.bolt_rows.clear();
+        self.bolt_note.clear();
+        self.bolt_error.clear();
+        let raw = self.bolt_raw.clone();
+        raw.update(cx, |s, cx| s.set_value("", window, cx));
+        self.set_status("已清空（起始节点编号保留）", true);
+        cx.notify();
+    }
+
+    fn do_paste_bolts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
+            let raw = self.bolt_raw.clone();
+            raw.update(cx, |s, cx| s.set_value(text, window, cx));
+            self.set_status("已从剪贴板读入数据", true);
+        } else {
+            self.set_status("剪贴板里没有文本", false);
+        }
+        cx.notify();
+    }
+
+    fn do_export_bolts(&mut self, cx: &mut Context<Self>) {
+        if self.bolt_rows.is_empty() {
+            self.set_status("还没有可导出的数据，先做一次转换", false);
+            cx.notify();
+            return;
+        }
+        let mut rows: Vec<logic::BoltRow> = Vec::with_capacity(self.bolt_rows.len());
+        for r in &self.bolt_rows {
+            rows.push(logic::BoltRow {
+                node: Toolbox::value(cx, &r[0]),
+                fx: Toolbox::value(cx, &r[1]),
+                fy: Toolbox::value(cx, &r[2]),
+                rz: Toolbox::value(cx, &r[3]),
+            });
+        }
+        let csv = logic::bolts_to_csv(&rows);
+        match file_dialog::save_csv("bolt_force.csv") {
+            Some(path) => match std::fs::write(&path, csv) {
+                Ok(_) => self.set_status(format!("已导出：{}", path.display()), true),
+                Err(e) => self.set_status(format!("写入失败：{e}"), false),
+            },
+            None => self.set_status("已取消导出", false),
+        }
+        cx.notify();
+    }
+
     fn mk_input(&mut self, window: &mut Window, cx: &mut Context<Self>, v: &str) -> Entity<InputState> {
         let e = cx.new(|cx| InputState::new(window, cx).default_value(v.to_string()));
         let sub = cx.observe(&e, |_, _, cx| cx.notify());
@@ -1687,7 +1972,7 @@ impl Render for Toolbox {
         };
 
         let side = self.sidebar(window, cx, p);
-        let head = self.page_head(p);
+        let head = self.page_head(cx, p);
         let bar = self.status_bar(p);
 
         div()
@@ -1696,6 +1981,17 @@ impl Render for Toolbox {
             .size_full()
             .font_family(FONT_FAMILY)
             .bg(rgba(veil(p.bg, 0xCC)))
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &ConvertAction, window, cx| match this.page {
+                0 => this.do_convert_lines(window, cx),
+                5 => this.do_convert_bolts(window, cx),
+                _ => {}
+            }))
+            .on_action(cx.listener(|this, _: &CopyAction, _, cx| match this.page {
+                0 => this.do_copy_lines(cx),
+                5 => this.do_export_bolts(cx),
+                _ => {}
+            }))
             .child(side)
             .child(
                 div()
@@ -1720,6 +2016,168 @@ impl Render for Toolbox {
             )
     }
 }
+
+// ==================== 快捷键动作 ====================
+
+gpui::actions!(shipfea, [ConvertAction, CopyAction]);
+
+// ==================== 设置记忆（ini） ====================
+
+fn theme_key(mode: u8) -> &'static str {
+    match mode {
+        0 => "light",
+        1 => "dark",
+        _ => "system",
+    }
+}
+
+mod settings {
+    use std::path::PathBuf;
+
+    /// exe 同级优先（便携），再用户配置目录（exe 在只读目录时）
+    fn candidates() -> Vec<PathBuf> {
+        let mut v = Vec::new();
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                v.push(dir.join("ship_fea_toolbox.ini"));
+            }
+        }
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            v.push(
+                PathBuf::from(appdata)
+                    .join("ShipFEAToolbox")
+                    .join("settings.ini"),
+            );
+        } else if let Some(home) = std::env::var_os("HOME") {
+            v.push(
+                PathBuf::from(home)
+                    .join(".config")
+                    .join("ship-fea-toolbox")
+                    .join("settings.ini"),
+            );
+        }
+        v
+    }
+
+    /// exe 换目录时旧 ini 会留在原处，取修改时间最新的那份，避免被旧文件压住
+    fn newest() -> Option<PathBuf> {
+        candidates()
+            .into_iter()
+            .filter(|p| p.exists())
+            .max_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
+    }
+
+    pub fn read(key: &str) -> Option<String> {
+        let path = newest()?;
+        let text = std::fs::read_to_string(&path).ok()?;
+        for line in text.lines() {
+            let line = line.trim();
+            if let Some((k, v)) = line.split_once('=') {
+                if k.trim().eq_ignore_ascii_case(key) {
+                    return Some(v.trim().to_string());
+                }
+            }
+        }
+        None
+    }
+
+    fn upsert(lines: &mut Vec<String>, key: &str, val: &str) {
+        let mut done = false;
+        for line in lines.iter_mut() {
+            if let Some((k, _)) = line.split_once('=') {
+                if k.trim().eq_ignore_ascii_case(key) {
+                    *line = format!("{key}={val}");
+                    done = true;
+                }
+            }
+        }
+        if !done {
+            lines.push(format!("{key}={val}"));
+        }
+    }
+
+    /// 只改 theme / top 两行，文件里其它键（旧版的 mode、scale 等）保留
+    pub fn save(theme: &str, pinned: bool) {
+        let Some(path) = newest().or_else(|| candidates().into_iter().next()) else {
+            return;
+        };
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let mut lines: Vec<String> = std::fs::read_to_string(&path)
+            .unwrap_or_default()
+            .lines()
+            .map(|l| l.to_string())
+            .collect();
+        upsert(&mut lines, "theme", theme);
+        upsert(&mut lines, "top", if pinned { "1" } else { "0" });
+        let body = lines.join("\r\n") + "\r\n";
+        let _ = std::fs::write(&path, body);
+    }
+}
+
+// ==================== 窗口置顶 ====================
+
+#[cfg(windows)]
+fn set_always_on_top(on: bool) {
+    type Hwnd = isize;
+    const HWND_TOPMOST: isize = -1;
+    const HWND_NOTOPMOST: isize = -2;
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn EnumWindows(cb: extern "system" fn(Hwnd, isize) -> i32, lparam: isize) -> i32;
+        fn GetWindowThreadProcessId(h: Hwnd, pid: *mut u32) -> u32;
+        fn IsWindowVisible(h: Hwnd) -> i32;
+        fn SetWindowPos(h: Hwnd, after: isize, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcessId() -> u32;
+    }
+
+    struct Find {
+        pid: u32,
+        found: Vec<Hwnd>,
+    }
+
+    extern "system" fn collect(h: Hwnd, lp: isize) -> i32 {
+        let f = unsafe { &mut *(lp as *mut Find) };
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(h, &mut pid) };
+        if pid == f.pid && unsafe { IsWindowVisible(h) } != 0 {
+            f.found.push(h);
+        }
+        1
+    }
+
+    let mut f = Find {
+        pid: unsafe { GetCurrentProcessId() },
+        found: Vec::new(),
+    };
+    unsafe { EnumWindows(collect, &mut f as *mut Find as isize) };
+    // 只取本进程的可见窗口，避免按标题找错到旧版实例
+    for h in f.found {
+        unsafe {
+            SetWindowPos(
+                h,
+                if on { HWND_TOPMOST } else { HWND_NOTOPMOST },
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn set_always_on_top(_on: bool) {}
 
 // ==================== 另存为对话框 ====================
 
@@ -1870,6 +2328,10 @@ fn main() {
     application().run(|cx: &mut App| {
         gpui_component::init(cx);
         let _ = cx.text_system().add_fonts(vec![FONT.into()]);
+        cx.bind_keys([
+            KeyBinding::new("ctrl-enter", ConvertAction, None),
+            KeyBinding::new("ctrl-d", CopyAction, None),
+        ]);
         let bounds = Bounds::centered(None, size(px(1270.), px(900.)), cx);
         cx.open_window(
             WindowOptions {
@@ -1885,7 +2347,10 @@ fn main() {
             },
             |window, cx| {
                 fit_window(window, cx);
-                cx.new(|cx| Toolbox::new(window, cx))
+                let view = cx.new(|cx| Toolbox::new(window, cx));
+                let handle = view.read(cx).focus_handle.clone();
+                window.focus(&handle, cx);
+                view
             },
         )
         .detach_and_log_err(cx);
