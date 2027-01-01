@@ -1,8 +1,8 @@
 [package]
 name = "ship-fea-gpui-preview"
-version = "0.1.0"
+version = "2.0.0"
 edition = "2021"
-description = "船舶有限元工具箱 GPUI 界面原型（只做外观与交互，不含计算逻辑）"
+description = "船舶有限元工具箱 · GPUI 版（完整功能）"
 
 # 独立工程：不并入主 crate 的包，避免互相影响
 [workspace]
@@ -10,6 +10,8 @@ description = "船舶有限元工具箱 GPUI 界面原型（只做外观与交�
 [dependencies]
 gpui = { path = "vendor/gpui", default-features = false, features = ["font-kit", "wayland", "x11"] }
 gpui_platform = "0.3.0"
+gpui-component = { version = "1.2.0" }
+gpui-base = { version = "1.2.0" }
 
 # debug-assertions 保持开启，这样 d3d11 后端走运行时编译着色器（交叉编译没有 fxc.exe）；
 # 同时开 O2 与去掉调试信息，保证 4K 下流畅且体积可控。
