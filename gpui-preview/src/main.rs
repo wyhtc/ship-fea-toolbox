@@ -12,6 +12,7 @@ use gpui::prelude::*;
 use gpui::*;
 use gpui_base::input::{Textarea, TextareaState};
 use gpui_component::input::{Input, InputState};
+use gpui_component::theme::{Theme as UiTheme, ThemeMode};
 use gpui_platform::application;
 
 const FONT: &[u8] = include_bytes!("../../assets/font_shipfea.otf");
@@ -342,6 +343,8 @@ struct Toolbox {
     theme: u8,
     status: String,
     status_ok: bool,
+    /// 组件主题是否已跟随深浅色同步过
+    theme_synced: Option<bool>,
 
     // 线型坐标提取
     line_mode: usize,
@@ -429,6 +432,7 @@ impl Toolbox {
             theme: 2,
             status: "就绪".to_string(),
             status_ok: true,
+            theme_synced: None,
             line_mode: 0,
             line_f,
             line_raw,
@@ -1667,6 +1671,10 @@ impl Toolbox {
 impl Render for Toolbox {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let dark = self.is_dark(window);
+        if self.theme_synced != Some(dark) {
+            UiTheme::change(if dark { ThemeMode::Dark } else { ThemeMode::Light }, None, cx);
+            self.theme_synced = Some(dark);
+        }
         let p = pal(dark);
 
         let body: Div = match self.page {
@@ -1860,6 +1868,7 @@ fn fit_window(window: &mut Window, cx: &mut App) {
 
 fn main() {
     application().run(|cx: &mut App| {
+        gpui_component::init(cx);
         let _ = cx.text_system().add_fonts(vec![FONT.into()]);
         let bounds = Bounds::centered(None, size(px(1270.), px(900.)), cx);
         cx.open_window(
